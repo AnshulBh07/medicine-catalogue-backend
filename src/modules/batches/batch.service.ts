@@ -48,6 +48,12 @@ const batchInclude = {
   },
 } as const;
 
+const batchIncludePublic = {
+  medicine: { select: { id: true, name: true, active: true } },
+} as const;
+
+const getBatchInclude = (isAdmin: boolean) => (isAdmin ? batchInclude : batchIncludePublic);
+
 export type BatchStore = typeof prisma;
 
 const toDateOnly = (date: Date): string => {
@@ -108,7 +114,7 @@ export const getLatestBatchForMedicine = async (
 ) => {
   return db.batch.findFirst({
     where: { medicineId },
-    orderBy: { createdAt: 'desc' },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     include: batchInclude,
   });
 };
@@ -131,10 +137,10 @@ export const listBatches = async (
           }
         : {}),
     },
-    include: batchInclude,
-    orderBy: { expiryDate: 'asc' },
+    include: getBatchInclude(isAdmin),
+    orderBy: [{ expiryDate: 'asc' }, { id: 'asc' }],
   });
-  return batches.map((b) => toPublicBatch(b, isAdmin));
+  return batches.map((b) => toPublicBatch(b as BatchRecord, isAdmin));
 };
 
 export const getBatch = async (
@@ -143,11 +149,11 @@ export const getBatch = async (
   isAdmin = false,
   db: BatchStore = prisma,
 ): Promise<PublicBatch> => {
-  const batch = await db.batch.findUnique({ where: { id }, include: batchInclude });
+  const batch = await db.batch.findUnique({ where: { id }, include: getBatchInclude(isAdmin) });
   if (!batch || (!includeInactive && !batch.medicine.active)) {
     throw batchNotFound();
   }
-  return toPublicBatch(batch, isAdmin);
+  return toPublicBatch(batch as BatchRecord, isAdmin);
 };
 
 export const createBatch = async (
@@ -156,7 +162,6 @@ export const createBatch = async (
   isAdmin = false,
   db = prisma,
 ): Promise<PublicBatch> => {
-  await ensureActiveMedicine(input.medicineId, db as unknown as BatchStore);
   ensureDateOrder(input.manufacturingDate ?? null, input.expiryDate);
 
   const commData = input.commercialDetails || (input.mrp !== undefined ? {
@@ -169,6 +174,7 @@ export const createBatch = async (
   } : undefined);
 
   return (db as unknown as typeof prisma).$transaction(async (tx) => {
+    await ensureActiveMedicine(input.medicineId, tx as unknown as BatchStore);
     let createdBatch: BatchRecord;
     try {
       createdBatch = (await tx.batch.create({
@@ -303,6 +309,12 @@ export const updateBatch = async (
             updatedBy: userId,
           },
         });
+      } else {
+        throw new AppError(
+          400,
+          'MRP_REQUIRED',
+          'MRP is required when creating initial commercial details for a batch',
+        );
       }
 
       const refreshed = await tx.batch.findUnique({

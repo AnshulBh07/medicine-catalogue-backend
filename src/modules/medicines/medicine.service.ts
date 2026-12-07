@@ -264,7 +264,15 @@ export const listMedicines = async (
   const medicines = await db.medicine.findMany({
     where: {
       ...(input.includeInactive ? {} : { active: true }),
-      ...(input.search ? { name: { contains: input.search, mode: 'insensitive' } } : {}),
+      ...(input.search
+        ? {
+            OR: [
+              { name: { contains: input.search, mode: 'insensitive' } },
+              { manufacturer: { name: { contains: input.search, mode: 'insensitive' } } },
+              { composition: { displayText: { contains: input.search, mode: 'insensitive' } } },
+            ],
+          }
+        : {}),
       ...(input.form ? { form: input.form } : {}),
       ...(input.manufacturerId ? { manufacturerId: input.manufacturerId } : {}),
       ...(input.mrId ? { mrId: input.mrId } : {}),
@@ -394,7 +402,7 @@ const resolveCompositionFromSalts = async (
   const resolvedSalts: Array<{ id: string; name: string; amount: number; unit: CompositionSalt['unit'] }> = [];
 
   for (const item of saltInputs) {
-    const rawName = (item.name || item.saltName)?.trim();
+    const rawName = (item.name || item.saltName)?.trim().replace(/\s+/g, ' ');
     let saltRecord: { id: string; name: string; active: boolean } | null = null;
 
     if (item.saltId) {
@@ -480,7 +488,6 @@ const resolveCompositionFromSalts = async (
 
   const candidateCompositions = await tx.composition.findMany({
     where: {
-      active: true,
       compositionSaltLinks: {
         some: {
           compositionSaltId: { in: compositionSaltIds },
@@ -492,13 +499,19 @@ const resolveCompositionFromSalts = async (
     },
   });
 
-  const matchingComp = candidateCompositions.find((comp: { compositionSaltLinks: Array<{ compositionSaltId: string }> }) => {
+  const matchingComp = candidateCompositions.find((comp: { id: string; active: boolean; compositionSaltLinks: Array<{ compositionSaltId: string }> }) => {
     if (comp.compositionSaltLinks.length !== compositionSaltIds.length) return false;
     const linkedIds = new Set(comp.compositionSaltLinks.map((l) => l.compositionSaltId));
     return compositionSaltIds.every((id) => linkedIds.has(id));
   });
 
   if (matchingComp) {
+    if (matchingComp.active === false) {
+      await tx.composition.update({
+        where: { id: matchingComp.id },
+        data: { active: true },
+      });
+    }
     return matchingComp.id;
   }
 
@@ -851,12 +864,22 @@ export const updateMedicine = async (
     if (commData && userId) {
       let latestBatch = await getLatestBatchForMedicine(id, tx as unknown as typeof prisma);
       if (!latestBatch) {
+        if (commData.mrp === undefined) {
+          throw new AppError(
+            400,
+            'MRP_REQUIRED',
+            'MRP is required when creating initial commercial details for a medicine without batches',
+          );
+        }
+        const now = new Date();
+        const mfgDateUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+        const expiryDateUtc = new Date(Date.UTC(now.getUTCFullYear() + 2, now.getUTCMonth(), now.getUTCDate()));
         latestBatch = await tx.batch.create({
           data: {
             medicineId: id,
             batchNumber: 'BATCH-001',
-            manufacturingDate: new Date(),
-            expiryDate: new Date(Date.now() + 2 * 365 * 24 * 60 * 60 * 1000),
+            manufacturingDate: mfgDateUtc,
+            expiryDate: expiryDateUtc,
           },
           include: {
             medicine: { select: { id: true, name: true, active: true } },
@@ -914,6 +937,12 @@ export const updateMedicine = async (
             updatedBy: userId,
           },
         });
+      } else {
+        throw new AppError(
+          400,
+          'MRP_REQUIRED',
+          'MRP is required when creating initial commercial details',
+        );
       }
 
       const refreshed = await tx.medicine.findUnique({
@@ -972,7 +1001,7 @@ export const deactivateMedicine = async (
 
   const result = toPublicMedicine((await db.medicine.update({
     where: { id },
-    data: { active: false },
+    data: { active: false, ...(existing.imageUrl ? { imageUrl: null } : {}) },
     include: medicineInclude,
   })) as MedicineRecord);
 
@@ -984,6 +1013,24 @@ export const deactivateMedicine = async (
         { err: storageErr, medicineId: result.id },
         'Failed to delete deactivated medicine image from R2 storage',
       );
+    }
+  }
+
+  // Resolve any active expiry notifications for batches belonging to this deactivated medicine (AUD-042)
+  if (existing.batches && existing.batches.length > 0) {
+    for (const batch of existing.batches) {
+      try {
+        await NotificationService.resolveOrSupersede(
+          'MEDICINE_BATCH',
+          batch.id,
+          ['MEDICINE_EXPIRED', 'MEDICINE_EXPIRING_SOON'],
+        );
+      } catch (notifErr) {
+        logger.warn(
+          { err: notifErr, medicineId: result.id, batchId: batch.id },
+          'Failed to resolve batch expiry notifications on medicine deactivation',
+        );
+      }
     }
   }
 

@@ -7,7 +7,7 @@ export interface GracefulShutdownDeps {
     closeAllConnections?: () => void;
   };
   disconnectDb: () => Promise<void>;
-  stopScheduler: () => void;
+  stopScheduler: () => void | Promise<void>;
   gracePeriodMs?: number;
   forceExitMs?: number;
   onForceExit?: () => void;
@@ -30,7 +30,9 @@ export const createGracefulShutdown = ({
 
     shuttingDown = true;
     logger.info(`Received ${signal}; shutting down gracefully`);
-    stopScheduler();
+    await Promise.resolve(stopScheduler()).catch((err) => {
+      logger.warn({ err }, 'Error while stopping scheduler during shutdown');
+    });
 
     const forceExitTimeout = setTimeout(() => {
       logger.error(`Graceful shutdown timed out after ${forceExitMs}ms; forcing exit`);

@@ -1,4 +1,9 @@
 import { z } from 'zod';
+import {
+  boundedJsonValue,
+  strictMoney,
+  strictPercent,
+} from '../../common/validation.utils.js';
 
 const dateOnly = z
   .string()
@@ -27,46 +32,10 @@ const validateDateOrder = <T extends { manufacturingDate?: Date | null; expiryDa
   }
 };
 
-const hasMaxTwoDecimals = (value: number): boolean => {
-  const str = value.toString();
-  if (str.includes('e') || str.includes('E')) {
-    return Number(value.toFixed(2)) === value;
-  }
-  const parts = str.split('.');
-  return parts.length <= 1 || (parts[1] !== undefined && parts[1].length <= 2);
-};
-
-const money = z.coerce.number()
-  .finite()
-  .nonnegative()
-  .max(9999999999.99)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Value must have at most 2 decimal places',
-  });
-
-const discountPercent = z.coerce.number()
-  .finite()
-  .min(0)
-  .max(100)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Discount percent must have at most 2 decimal places',
-  });
-
-const gstPercent = z.coerce.number()
-  .finite()
-  .min(0)
-  .max(100)
-  .refine(hasMaxTwoDecimals, {
-    message: 'GST percent must have at most 2 decimal places',
-  });
-
-const jsonValue: z.ZodType<unknown> = z.lazy(() => z.union([
-  z.string(),
-  z.number().finite(),
-  z.boolean(),
-  z.array(jsonValue),
-  z.record(z.string(), jsonValue),
-]));
+const money = strictMoney();
+const discountPercent = strictPercent('Discount percent');
+const gstPercent = strictPercent('GST percent');
+const jsonValue: z.ZodType<unknown> = boundedJsonValue;
 
 export const batchCommercialDetailsSchema = z.object({
   purchaseRate: money.optional().default(0),
@@ -101,7 +70,22 @@ export const createBatchSchema = z
     privateNotes: z.string().trim().max(100000).nullable().optional(),
   })
   .strict()
-  .superRefine(validateDateOrder);
+  .superRefine((value, context) => {
+    validateDateOrder(value, context);
+    const hasTopLevelCommercial =
+      value.purchaseRate !== undefined ||
+      value.discountPercent !== undefined ||
+      value.gstPercent !== undefined ||
+      value.scheme !== undefined ||
+      value.privateNotes !== undefined;
+    if (hasTopLevelCommercial && !value.commercialDetails && value.mrp === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['mrp'],
+        message: 'MRP is required when providing commercial details for a new batch',
+      });
+    }
+  });
 
 export const updateBatchSchema = z
   .object({

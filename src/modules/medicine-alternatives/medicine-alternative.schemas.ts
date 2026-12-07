@@ -5,7 +5,8 @@ export const createMedicineAlternativeSchema = z
     sourceMedicineId: z.string().uuid('Invalid source medicine ID'),
     alternativeMedicineIds: z
       .array(z.string().uuid('Invalid alternative medicine ID'))
-      .min(1, 'At least one alternative medicine must be specified'),
+      .min(1, 'At least one alternative medicine must be specified')
+      .max(25, 'At most 25 alternative medicines can be specified'),
   })
   .refine((data) => !data.alternativeMedicineIds.includes(data.sourceMedicineId), {
     message: 'A medicine cannot be an alternative to itself',
@@ -22,7 +23,8 @@ export const updateMedicineAlternativeSchema = z
   .object({
     alternativeMedicineIds: z
       .array(z.string().uuid('Invalid alternative medicine ID'))
-      .min(1, 'At least one alternative medicine must be specified'),
+      .min(1, 'At least one alternative medicine must be specified')
+      .max(25, 'At most 25 alternative medicines can be specified'),
   })
   .refine((data) => new Set(data.alternativeMedicineIds).size === data.alternativeMedicineIds.length, {
     message: 'Duplicate alternative medicines are not allowed',

@@ -34,16 +34,22 @@ export async function seedDatabase() {
     },
   });
 
-  // 2. Clear old test-generated placeholder medicines, commercial details, compositions, salts
-  await prisma.commercialDetails.deleteMany({});
-  await prisma.batch.deleteMany({});
-  await prisma.medicine.deleteMany({});
-  await prisma.compositionCompositionSalt.deleteMany({});
-  await prisma.compositionSalt.deleteMany({});
-  await prisma.composition.deleteMany({});
-  await prisma.salt.deleteMany({});
-  await prisma.mR.deleteMany({});
-  await prisma.manufacturer.deleteMany({});
+  // 2. Clear old test-generated placeholder records atomically in FK-safe order (AUD-029)
+  await prisma.$transaction(async (tx) => {
+    await tx.notification.deleteMany({});
+    await tx.deal.deleteMany({});
+    await tx.shortageItem.deleteMany({});
+    await tx.medicineAlternative.deleteMany({});
+    await tx.commercialDetails.deleteMany({});
+    await tx.batch.deleteMany({});
+    await tx.medicine.deleteMany({});
+    await tx.compositionCompositionSalt.deleteMany({});
+    await tx.compositionSalt.deleteMany({});
+    await tx.composition.deleteMany({});
+    await tx.salt.deleteMany({});
+    await tx.mR.deleteMany({});
+    await tx.manufacturer.deleteMany({});
+  });
 
   logger.info('Cleaned previous database records.');
 

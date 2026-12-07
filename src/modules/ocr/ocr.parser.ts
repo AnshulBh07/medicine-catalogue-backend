@@ -356,13 +356,16 @@ export function parseMedicinePackagingText(rawText: string): ExtractedMedicineDa
         candidate &&
         candidate.length >= 2 &&
         candidate.length <= 60 &&
-        !/^(rx|schedule\s*[hg]|warning|caution|for\s*external|keep\s*out|mfg|mfd|exp|b\.?no|m\.?r\.?p|batch)/i.test(
+        !/^(rx|schedule\s*[hg]|warning|caution|for\s*external|keep\s*out|mfg|mfd|exp|b\.?no|m\.?r\.?p|batch|incl\.?\s*of|inclusive\s*of|max(?:imum)?\s*retail\s*price|rs\.?|₹)/i.test(
           candidate,
         ) &&
         !/^(manufactured|marketed|each|composition|store\s*in|dosage|direction|contains|equivalent)/i.test(
           candidate,
         ) &&
-        !/\b(?:equivalent\s*to|contains|trihydrate|diluted)\b/i.test(candidate) &&
+        !/\b(?:equivalent\s*to|contains|trihydrate|diluted|all\s*taxes)\b/i.test(candidate) &&
+        !/^\d+\s*(?:tablets?|tabs?|capsules?|caps?|ml|g|gm|strips?|bottles?|sachets?|vials?|pieces?|units?)\b/i.test(
+          candidate,
+        ) &&
         (!result.manufacturer || !result.manufacturer.includes(candidate))
       ) {
         result.name = candidate;

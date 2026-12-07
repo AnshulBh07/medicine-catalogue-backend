@@ -26,6 +26,10 @@ export const manufacturerIdSchema = z.object({
   id: z.string().uuid(),
 });
 
+export const deleteManufacturerQuerySchema = z.object({
+  permanent: z.enum(['true', 'false']).optional(),
+});
+
 export const listManufacturersSchema = z.object({
   search: z.string().trim().optional(),
   includeInactive: z

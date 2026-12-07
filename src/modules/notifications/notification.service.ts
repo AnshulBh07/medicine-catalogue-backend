@@ -85,6 +85,25 @@ export class NotificationService {
     db: Prisma.TransactionClient | typeof prisma = prisma,
   ): Promise<PublicNotification | null> {
     try {
+      const notifData = {
+        userId: input.userId,
+        type: input.type,
+        priority: input.priority,
+        title: input.title,
+        message: input.message,
+        entityType: input.entityType,
+        entityId: input.entityId ?? null,
+        dedupeKey: input.dedupeKey ?? null,
+        metadata:
+          input.metadata === undefined || input.metadata === null
+            ? Prisma.DbNull
+            : input.metadata,
+        isRead: false,
+        readAt: null,
+        isResolved: false,
+        resolvedAt: null,
+      };
+
       if (input.dedupeKey) {
         const existing = await db.notification.findUnique({
           where: {
@@ -97,27 +116,28 @@ export class NotificationService {
         if (existing) {
           return toPublicNotification(existing);
         }
+
+        // Use createMany({ skipDuplicates: true }) when available to avoid raising
+        // P2002 / PostgreSQL 25P02 inside surrounding transactions (AUD-041).
+        if (typeof db.notification.createMany === 'function') {
+          await db.notification.createMany({
+            data: [notifData],
+            skipDuplicates: true,
+          });
+          const resolved = await db.notification.findUnique({
+            where: {
+              userId_dedupeKey: {
+                userId: input.userId,
+                dedupeKey: input.dedupeKey,
+              },
+            },
+          });
+          return resolved ? toPublicNotification(resolved) : null;
+        }
       }
 
       const notif = await db.notification.create({
-        data: {
-          userId: input.userId,
-          type: input.type,
-          priority: input.priority,
-          title: input.title,
-          message: input.message,
-          entityType: input.entityType,
-          entityId: input.entityId ?? null,
-          dedupeKey: input.dedupeKey ?? null,
-          metadata:
-            input.metadata === undefined || input.metadata === null
-              ? Prisma.DbNull
-              : input.metadata,
-          isRead: false,
-          readAt: null,
-          isResolved: false,
-          resolvedAt: null,
-        },
+        data: notifData,
       });
 
       return toPublicNotification(notif);
@@ -349,22 +369,34 @@ export class NotificationService {
     db: Prisma.TransactionClient | typeof prisma = prisma,
   ): Promise<number> {
     const now = new Date();
-    const result = await db.notification.updateMany({
-      where: {
-        entityType,
-        entityId,
-        ...(types && types.length > 0 ? { type: { in: types } } : {}),
-        isResolved: false,
-      },
-      data: {
-        isResolved: true,
-        resolvedAt: now,
-        isRead: true,
-        readAt: now,
-      },
-    });
+    const baseWhere: Prisma.NotificationWhereInput = {
+      entityType,
+      entityId,
+      ...(types && types.length > 0 ? { type: { in: types } } : {}),
+      isResolved: false,
+    };
 
-    return result.count;
+    // Preserve original readAt timestamp for notifications that were already read (AUD-056)
+    const [unreadRes, readRes] = await Promise.all([
+      db.notification.updateMany({
+        where: { ...baseWhere, isRead: false },
+        data: {
+          isResolved: true,
+          resolvedAt: now,
+          isRead: true,
+          readAt: now,
+        },
+      }),
+      db.notification.updateMany({
+        where: { ...baseWhere, isRead: true },
+        data: {
+          isResolved: true,
+          resolvedAt: now,
+        },
+      }),
+    ]);
+
+    return unreadRes.count + readRes.count;
   }
 
   /**
@@ -508,9 +540,11 @@ export class NotificationService {
       });
     }
 
-    if (notificationsToInsert.length > 0) {
+    // Chunk bulk inserts to prevent exceeding Postgres parameter limits at scale (AUD-028, OPT-03)
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < notificationsToInsert.length; i += CHUNK_SIZE) {
       await db.notification.createMany({
-        data: notificationsToInsert,
+        data: notificationsToInsert.slice(i, i + CHUNK_SIZE),
         skipDuplicates: true,
       });
     }
@@ -544,15 +578,78 @@ export class NotificationService {
       },
     });
 
-    let inactiveDealsCount = 0;
+    if (inactiveDeals.length === 0) {
+      return { inactiveDealsCount: 0 };
+    }
 
+    // Fetch active ADMIN recipients once (eliminates N+1 queries per deal, AUD-028 / OPT-03)
+    const activeAdmins = await db.user.findMany({
+      where: { active: true, role: 'ADMIN' },
+      select: { id: true },
+    });
+    if (activeAdmins.length === 0) {
+      return { inactiveDealsCount: 0 };
+    }
+
+    const adminIds = activeAdmins.map((u) => u.id);
+
+    if (typeof db.notification.createMany === 'function') {
+      const notificationsToInsert: Prisma.NotificationCreateManyInput[] = [];
+      for (const deal of inactiveDeals) {
+        const title = 'Deal needs attention';
+        const message = `${deal.medicine.name} deal has had no\nstatus change for 30 days.`;
+        const dedupeKey = `DEAL_INACTIVE_30_DAYS:${deal.id}:${deal.statusUpdatedAt.getTime()}`;
+        const metadata: Prisma.InputJsonValue = {
+          dealId: deal.id,
+          medicineId: deal.medicineId,
+          medicineName: deal.medicine.name,
+          mrId: deal.mrId,
+          mrName: deal.mr.name,
+          status: deal.status,
+          statusUpdatedAt: deal.statusUpdatedAt.toISOString(),
+        };
+
+        for (const userId of adminIds) {
+          notificationsToInsert.push({
+            userId,
+            type: 'DEAL_INACTIVE_30_DAYS',
+            priority: 'ATTENTION',
+            title,
+            message,
+            entityType: 'MEDICINE_DEAL',
+            entityId: deal.id,
+            dedupeKey,
+            metadata,
+            isRead: false,
+            readAt: null,
+            isResolved: false,
+            resolvedAt: null,
+          });
+        }
+      }
+
+      let totalInserted = 0;
+      const CHUNK_SIZE = 500;
+      for (let i = 0; i < notificationsToInsert.length; i += CHUNK_SIZE) {
+        const res = await db.notification.createMany({
+          data: notificationsToInsert.slice(i, i + CHUNK_SIZE),
+          skipDuplicates: true,
+        });
+        totalInserted += res.count;
+      }
+
+      const inactiveDealsCount = Math.ceil(totalInserted / adminIds.length);
+      return { inactiveDealsCount };
+    }
+
+    let inactiveDealsCount = 0;
     for (const deal of inactiveDeals) {
       const title = 'Deal needs attention';
       const message = `${deal.medicine.name} deal has had no\nstatus change for 30 days.`;
       const dedupeKey = `DEAL_INACTIVE_30_DAYS:${deal.id}:${deal.statusUpdatedAt.getTime()}`;
 
-      const created = await this.createForRole(
-        'ADMIN',
+      const created = await this.createForUsers(
+        adminIds,
         {
           type: 'DEAL_INACTIVE_30_DAYS',
           priority: 'ATTENTION',
@@ -571,7 +668,7 @@ export class NotificationService {
             statusUpdatedAt: deal.statusUpdatedAt.toISOString(),
           },
         },
-        { db },
+        db,
       );
 
       if (created.length > 0) inactiveDealsCount++;

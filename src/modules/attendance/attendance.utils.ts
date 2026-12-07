@@ -95,10 +95,12 @@ export const calculateSalary = (input: SalaryCalculationInput): SalaryCalculatio
   // - FULL_DAY employee: 1 full day = 2 units, so unit rate is dailySalary / 2
   // - HALF_DAY employee: normal shift is 1 unit, so unit rate is monthlySalary / workingDays
   const dailySalary = Number((salary / workingDays).toFixed(4));
-  const unitRate = shiftType === 'HALF_DAY' ? dailySalary : dailySalary / 2;
+  const unitRate = Number((salary / expectedWorkUnits).toFixed(4));
 
-  // Extra time is paid at normal rate with no overtime premium
-  const estimatedSalary = Math.round(totalWorkUnits * unitRate);
+  // Compute estimatedSalary directly from unrounded ratio to avoid compounding
+  // intermediate dailySalary rounding errors across a full month (AUD-034).
+  // Extra time is paid at normal rate with no overtime premium.
+  const estimatedSalary = Math.round((totalWorkUnits * salary) / expectedWorkUnits);
 
   return {
     payableDays,

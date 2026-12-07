@@ -10,14 +10,14 @@ const nameSchema = z
 export const createSaltSchema = z
   .object({
     name: nameSchema,
-    description: z.string().trim().nullable().optional(),
+    description: z.string().trim().max(5000).nullable().optional(),
   })
   .strict();
 
 export const updateSaltSchema = z
   .object({
     name: nameSchema.optional(),
-    description: z.string().trim().nullable().optional(),
+    description: z.string().trim().max(5000).nullable().optional(),
     active: z.boolean().optional(),
   })
   .strict()

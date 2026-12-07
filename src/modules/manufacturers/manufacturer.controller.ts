@@ -41,7 +41,8 @@ export const updateManufacturerController: RequestHandler = async (request, resp
 };
 
 export const deleteManufacturerController: RequestHandler = async (request, response) => {
-  const permanent = request.query.permanent === 'true';
+  const query = (request.validatedQuery ?? request.query) as { permanent?: string };
+  const permanent = query.permanent === 'true';
   if (permanent) {
     const result = await deleteManufacturer(request.params.id as string);
     response.status(200).json(result);

@@ -13,3 +13,101 @@ export const scanMedicinePhotosSchema = z.object({
 
 export type ScanMedicinePhotosInput = z.infer<typeof scanMedicinePhotosSchema>;
 export type ScanMedicinePhotoItem = z.infer<typeof scanMedicinePhotoItemSchema>;
+
+const medicineFormEnum = z.enum([
+  'TABLET',
+  'CAPSULE',
+  'SYRUP',
+  'LIQUID',
+  'SUSPENSION',
+  'OINTMENT',
+  'CREAM',
+  'GEL',
+  'POWDER',
+  'INJECTION',
+  'DROPS',
+  'SPRAY',
+  'INHALER',
+  'LOTION',
+  'SOLUTION',
+  'OTHER',
+]);
+
+const medicinePackUnitEnum = z.enum([
+  'TABLET',
+  'CAPSULE',
+  'ML',
+  'MG',
+  'G',
+  'PIECE',
+  'VIAL',
+  'AMPULE',
+  'BOTTLE',
+  'TUBE',
+  'SACHET',
+  'OTHER',
+]);
+
+const compositionSaltUnitEnum = z.enum([
+  'MG',
+  'MCG',
+  'G',
+  'ML',
+  'IU',
+  'PERCENT',
+  'OTHER',
+]);
+
+export const strengthComponentSchema = z.object({
+  amount: z.number().positive().max(1000000),
+  unit: compositionSaltUnitEnum,
+  perAmount: z.number().positive().max(100000).optional(),
+  perUnit: compositionSaltUnitEnum.optional(),
+  formatted: z.string().max(100).optional(),
+});
+
+export const matchCatalogueSchema = z
+  .object({
+    medicineName: z.string().trim().min(1).max(255).nullable().optional(),
+    compositionText: z.string().trim().min(1).max(2000).nullable().optional(),
+    strength: z
+      .object({
+        displayText: z.string().trim().max(255).optional(),
+        components: z.array(strengthComponentSchema).max(10),
+      })
+      .nullable()
+      .optional(),
+    dosageForm: medicineFormEnum.nullable().optional(),
+    packSize: z
+      .object({
+        quantity: z.number().positive().max(100000),
+        unit: medicinePackUnitEnum,
+      })
+      .nullable()
+      .optional(),
+    manufacturer: z
+      .object({
+        name: z.string().trim().min(1).max(255),
+        role: z.enum(['MANUFACTURER', 'MARKETER', 'UNKNOWN']).optional(),
+        marketerName: z.string().trim().max(255).nullable().optional(),
+      })
+      .nullable()
+      .optional(),
+    maxCandidates: z.number().int().min(1).max(20).optional(),
+  })
+  .strict()
+  .refine(
+    (data) =>
+      Boolean(
+        data.medicineName ||
+          data.compositionText ||
+          (data.strength && data.strength.components.length > 0) ||
+          data.manufacturer?.name,
+      ),
+    {
+      message:
+        'At least one structured extraction field (medicineName, compositionText, strength, or manufacturer) is required for catalogue matching.',
+    },
+  );
+
+export type MatchCatalogueInput = z.infer<typeof matchCatalogueSchema>;

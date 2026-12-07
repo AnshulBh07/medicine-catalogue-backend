@@ -211,43 +211,60 @@ export const createCommercialDetailsForMedicine = async (
     let latestBatch = await getLatestBatchForMedicine(medicineId, tx);
 
     if (!latestBatch) {
-      latestBatch = await tx.batch.create({
-        data: {
-          medicineId,
-          batchNumber: 'BATCH-001',
-          manufacturingDate: new Date(),
-          expiryDate: new Date(Date.now() + 2 * 365 * 24 * 60 * 60 * 1000),
-        },
-        include: {
-          medicine: { select: { id: true, name: true, active: true } },
-          commercialDetails: {
-            include: {
-              updatedByUser: { select: { id: true, name: true } },
+      const now = new Date();
+      const mfgDateUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+      const expiryDateUtc = new Date(Date.UTC(now.getUTCFullYear() + 2, now.getUTCMonth(), now.getUTCDate()));
+      try {
+        latestBatch = await tx.batch.create({
+          data: {
+            medicineId,
+            batchNumber: 'BATCH-001',
+            manufacturingDate: mfgDateUtc,
+            expiryDate: expiryDateUtc,
+          },
+          include: {
+            medicine: { select: { id: true, name: true, active: true } },
+            commercialDetails: {
+              include: {
+                updatedByUser: { select: { id: true, name: true } },
+              },
             },
           },
-        },
-      });
+        });
+      } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+          throw duplicateCommercialDetails();
+        }
+        throw error;
+      }
     }
 
     if (latestBatch.commercialDetails) {
       throw duplicateCommercialDetails();
     }
 
-    const details = await tx.commercialDetails.create({
-      data: {
-        batchId: latestBatch.id,
-        purchaseRate: input.purchaseRate,
-        mrp: input.mrp,
-        discountPercent: input.discountPercent,
-        gstPercent: input.gstPercent ?? 0,
-        scheme: toPrismaScheme(input.scheme ?? null) ?? Prisma.DbNull,
-        privateNotes: input.privateNotes ?? null,
-        updatedBy,
-      },
-      include: commercialDetailsInclude,
-    });
+    try {
+      const details = await tx.commercialDetails.create({
+        data: {
+          batchId: latestBatch.id,
+          purchaseRate: input.purchaseRate,
+          mrp: input.mrp,
+          discountPercent: input.discountPercent,
+          gstPercent: input.gstPercent ?? 0,
+          scheme: toPrismaScheme(input.scheme ?? null) ?? Prisma.DbNull,
+          privateNotes: input.privateNotes ?? null,
+          updatedBy,
+        },
+        include: commercialDetailsInclude,
+      });
 
-    return toPublicCommercialDetails(details);
+      return toPublicCommercialDetails(details);
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw duplicateCommercialDetails();
+      }
+      throw error;
+    }
   });
 };
 
@@ -264,25 +281,10 @@ export const updateCommercialDetailsForMedicine = async (
   if (!medicine) throw medicineNotFound();
 
   return (db as unknown as typeof prisma).$transaction(async (tx) => {
-    let latestBatch = await getLatestBatchForMedicine(medicineId, tx);
+    const latestBatch = await getLatestBatchForMedicine(medicineId, tx);
 
     if (!latestBatch) {
-      latestBatch = await tx.batch.create({
-        data: {
-          medicineId,
-          batchNumber: 'BATCH-001',
-          manufacturingDate: new Date(),
-          expiryDate: new Date(Date.now() + 2 * 365 * 24 * 60 * 60 * 1000),
-        },
-        include: {
-          medicine: { select: { id: true, name: true, active: true } },
-          commercialDetails: {
-            include: {
-              updatedByUser: { select: { id: true, name: true } },
-            },
-          },
-        },
-      });
+      throw commercialDetailsNotFound();
     }
 
     const schemeValue = toPrismaScheme(input.scheme);
@@ -302,21 +304,25 @@ export const updateCommercialDetailsForMedicine = async (
         include: commercialDetailsInclude,
       });
       return toPublicCommercialDetails(details);
-    } else {
-      const details = await tx.commercialDetails.create({
-        data: {
-          batchId: latestBatch.id,
-          purchaseRate: input.purchaseRate ?? 0,
-          mrp: input.mrp ?? 0,
-          discountPercent: input.discountPercent ?? 0,
-          gstPercent: input.gstPercent ?? 0,
-          scheme: schemeValue ?? Prisma.DbNull,
-          privateNotes: input.privateNotes ?? null,
-          updatedBy,
-        },
-        include: commercialDetailsInclude,
-      });
-      return toPublicCommercialDetails(details);
     }
+
+    if (input.mrp === undefined) {
+      throw commercialDetailsNotFound();
+    }
+
+    const details = await tx.commercialDetails.create({
+      data: {
+        batchId: latestBatch.id,
+        purchaseRate: input.purchaseRate ?? 0,
+        mrp: input.mrp,
+        discountPercent: input.discountPercent ?? 0,
+        gstPercent: input.gstPercent ?? 0,
+        scheme: schemeValue ?? Prisma.DbNull,
+        privateNotes: input.privateNotes ?? null,
+        updatedBy,
+      },
+      include: commercialDetailsInclude,
+    });
+    return toPublicCommercialDetails(details);
   });
 };

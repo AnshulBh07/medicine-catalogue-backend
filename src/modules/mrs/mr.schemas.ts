@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { boundedPageQuery } from '../../common/validation.utils.js';
 
 const optionalText = (max: number) => z.string().trim().max(max).nullable().optional();
 
@@ -11,16 +12,27 @@ export type SortOrder = (typeof sortOrders)[number];
 const mrFields = {
   name: z.string().trim().min(1, 'Name is required').max(150),
   company: z.string().trim().max(255).nullable().optional(),
-  phone: z.string().trim().min(7, 'Phone number must be at least 7 digits').max(20).nullable().optional(),
-  email: z
-    .string()
-    .trim()
-    .toLowerCase()
-    .email('Invalid email address')
-    .max(255)
-    .nullable()
-    .optional()
-    .or(z.literal('').transform(() => null)),
+  phone: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? null : val),
+    z
+      .string()
+      .trim()
+      .min(7, 'Phone number must be at least 7 digits')
+      .max(20)
+      .nullable()
+      .optional(),
+  ),
+  email: z.preprocess(
+    (val) => (typeof val === 'string' && val.trim() === '' ? null : val),
+    z
+      .string()
+      .trim()
+      .toLowerCase()
+      .email('Invalid email address')
+      .max(255)
+      .nullable()
+      .optional(),
+  ),
   notes: optionalText(100000),
 };
 
@@ -56,7 +68,7 @@ export const listMrsSchema = z.object({
     .transform((value) => value === 'true'),
   sortBy: z.enum(mrSortFields).default('name'),
   sortOrder: z.enum(sortOrders).default('asc'),
-  page: z.coerce.number().int().min(1).default(1).optional(),
+  page: boundedPageQuery().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(50).optional(),
 });
 

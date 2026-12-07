@@ -63,7 +63,12 @@ describe('Admin Attendance & Salary Integration Tests', () => {
   });
 
   afterAll(async () => {
-    // Cascade delete users and their attendance records
+    // Delete attendance records first (AttendanceRecord.userId uses ON DELETE RESTRICT)
+    await prisma.attendanceRecord.deleteMany({
+      where: {
+        userId: { in: [adminUserId, employee1Id, employee2Id] },
+      },
+    });
     await prisma.user.deleteMany({
       where: {
         id: { in: [adminUserId, employee1Id, employee2Id] },

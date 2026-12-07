@@ -1,8 +1,9 @@
 import { z } from 'zod';
+import { strictStrengthAmount } from '../../common/validation.utils.js';
 
 const compositionSaltUnitSchema = z.enum(['MG', 'MCG', 'G', 'ML', 'IU', 'PERCENT', 'OTHER']);
 
-const amountSchema = z.coerce.number().finite().positive().max(9999999.999);
+const amountSchema = strictStrengthAmount();
 
 export const createCompositionSaltSchema = z
   .object({

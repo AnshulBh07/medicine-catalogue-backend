@@ -320,35 +320,61 @@ export const updateSalt = async (
         }
       }
 
-      for (const compId of affectedCompIds) {
-        const fullComp = await tx.composition.findUnique({
-          where: { id: compId },
-          include: {
-            compositionSaltLinks: {
-              include: {
-                compositionSalt: {
-                  include: {
-                    salt: { select: { id: true, name: true } },
-                  },
+      const affectedIdList = Array.from(affectedCompIds);
+      if (affectedIdList.length > 0) {
+        const compositionInclude = {
+          compositionSaltLinks: {
+            include: {
+              compositionSalt: {
+                include: {
+                  salt: { select: { id: true, name: true } },
                 },
               },
             },
           },
-        });
+        } as const;
 
-        if (fullComp) {
+        const fullComps =
+          typeof tx.composition.findMany === 'function'
+            ? await tx.composition.findMany({
+                where: { id: { in: affectedIdList } },
+                include: compositionInclude,
+              })
+            : (
+                await Promise.all(
+                  affectedIdList.map((compId) =>
+                    tx.composition.findUnique({
+                      where: { id: compId },
+                      include: compositionInclude,
+                    }),
+                  ),
+                )
+              ).filter((c): c is NonNullable<typeof c> => c !== null);
+
+        const updatesToRun: Array<{ id: string; displayText: string }> = [];
+        for (const fullComp of fullComps) {
           const saltItems = fullComp.compositionSaltLinks.map((l) => ({
             name: l.compositionSalt.salt.id === id ? normalizedName! : l.compositionSalt.salt.name,
             amount: l.compositionSalt.amount,
             unit: l.compositionSalt.unit,
           }));
-
           const regeneratedDisplayText = formatCompositionDisplayText(saltItems);
+          if (regeneratedDisplayText !== fullComp.displayText) {
+            updatesToRun.push({ id: fullComp.id, displayText: regeneratedDisplayText });
+          }
+        }
 
-          await tx.composition.update({
-            where: { id: compId },
-            data: { displayText: regeneratedDisplayText },
-          });
+        const CHUNK_SIZE = 20;
+        for (let i = 0; i < updatesToRun.length; i += CHUNK_SIZE) {
+          const chunk = updatesToRun.slice(i, i + CHUNK_SIZE);
+          await Promise.all(
+            chunk.map((u) =>
+              tx.composition.update({
+                where: { id: u.id },
+                data: { displayText: u.displayText },
+              }),
+            ),
+          );
         }
       }
 

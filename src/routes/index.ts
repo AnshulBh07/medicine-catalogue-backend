@@ -42,9 +42,17 @@ router.use('/manufacturers', manufacturersRouter);
 router.use('/uploads', uploadsRouter);
 router.use('/ocr', ocrRouter);
 
+const HEALTH_CHECK_TIMEOUT_MS = 3000;
+
 router.get('/health', async (_request, response) => {
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    await prisma.$queryRaw`SELECT 1`;
+    await Promise.race([
+      prisma.$queryRaw`SELECT 1`,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Health check timed out')), HEALTH_CHECK_TIMEOUT_MS);
+      }),
+    ]);
 
     response.status(200).json({
       status: 'ok',
@@ -57,5 +65,9 @@ router.get('/health', async (_request, response) => {
       api: 'ok',
       database: 'unreachable',
     });
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
   }
 });

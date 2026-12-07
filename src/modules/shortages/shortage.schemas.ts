@@ -49,31 +49,35 @@ export const createShortageItemSchema = z.object({
   status: shortageStatusSchema.default('PENDING').optional(),
 });
 
-export const patchShortageItemSchema = z.object({
-  quantity: z
-    .number({ message: 'Quantity must be a number' })
-    .finite({ message: 'Quantity must be a finite number' })
-    .int({ message: 'Quantity must be an integer' })
-    .positive({ message: 'Quantity must be greater than zero' })
-    .max(INT4_MAX, { message: 'Quantity exceeds maximum allowed value' })
-    .optional(),
-  currentQuantity: z
-    .number({ message: 'Current quantity must be a number' })
-    .finite({ message: 'Current quantity must be a finite number' })
-    .int({ message: 'Current quantity must be an integer' })
-    .min(0, { message: 'Current quantity must be zero or greater' })
-    .max(INT4_MAX, { message: 'Current quantity exceeds maximum allowed value' })
-    .nullable()
-    .optional(),
-  unit: shortageUnitSchema.optional(),
-  status: shortageStatusSchema.optional(),
-  note: z
-    .string()
-    .trim()
-    .max(500, { message: 'Note must not exceed 500 characters' })
-    .nullable()
-    .optional(),
-});
+export const patchShortageItemSchema = z
+  .object({
+    quantity: z
+      .number({ message: 'Quantity must be a number' })
+      .finite({ message: 'Quantity must be a finite number' })
+      .int({ message: 'Quantity must be an integer' })
+      .positive({ message: 'Quantity must be greater than zero' })
+      .max(INT4_MAX, { message: 'Quantity exceeds maximum allowed value' })
+      .optional(),
+    currentQuantity: z
+      .number({ message: 'Current quantity must be a number' })
+      .finite({ message: 'Current quantity must be a finite number' })
+      .int({ message: 'Current quantity must be an integer' })
+      .min(0, { message: 'Current quantity must be zero or greater' })
+      .max(INT4_MAX, { message: 'Current quantity exceeds maximum allowed value' })
+      .nullable()
+      .optional(),
+    unit: shortageUnitSchema.optional(),
+    status: shortageStatusSchema.optional(),
+    note: z
+      .string()
+      .trim()
+      .max(500, { message: 'Note must not exceed 500 characters' })
+      .nullable()
+      .optional(),
+  })
+  .refine((data) => Object.keys(data).length > 0, {
+    message: 'At least one field must be provided for update',
+  });
 
 export type ShortageDateQuery = z.infer<typeof shortageDateQuerySchema>;
 export type CreateShortageItemInput = z.infer<typeof createShortageItemSchema>;

@@ -7,21 +7,35 @@ import {
   startNotificationScheduler,
   stopNotificationScheduler,
 } from './modules/notifications/notification.scheduler.js';
+import { geminiProviderService } from './services/ai/gemini.service.js';
 
 const startServer = async (): Promise<void> => {
   await prisma.$connect();
 
-  startNotificationScheduler();
-
   const host = env.HOST;
   const server = app.listen(env.PORT, host, () => {
     logger.info(`Medicine Catalogue API started on ${host}:${env.PORT} (${env.NODE_ENV})`);
+    startNotificationScheduler();
+  });
+
+  server.on('error', (error: NodeJS.ErrnoException) => {
+    logger.fatal({ err: error, host, port: env.PORT }, 'HTTP server failed to bind or encountered fatal error');
+    void stopNotificationScheduler()
+      .catch(() => {})
+      .finally(() => {
+        void prisma.$disconnect().catch(() => {}).finally(() => {
+          process.exit(1);
+        });
+      });
   });
 
   const shutdown = createGracefulShutdown({
     server,
     disconnectDb: () => prisma.$disconnect(),
-    stopScheduler: stopNotificationScheduler,
+    stopScheduler: async () => {
+      await stopNotificationScheduler();
+      geminiProviderService.shutdown();
+    },
   });
 
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {

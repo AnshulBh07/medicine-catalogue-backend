@@ -76,7 +76,8 @@ const normalizeZero = (value: number): number => {
 const roundTo = (value: number, decimals = 2): number => {
   if (!Number.isFinite(value)) return 0;
   const factor = 10 ** decimals;
-  const rounded = Math.round((value + Number.EPSILON) * factor) / factor;
+  const sign = value < 0 ? -1 : 1;
+  const rounded = (sign * Math.round((Math.abs(value) + Number.EPSILON) * factor)) / factor;
   return Object.is(rounded, -0) ? 0 : rounded;
 };
 
@@ -130,13 +131,23 @@ export function parseSchemeQuantities(scheme: unknown): { buy: number; free: num
     const obj = scheme as Record<string, unknown>;
     const rawBuy = obj.buy !== undefined ? Number(obj.buy) : NaN;
     const rawFree = obj.free !== undefined ? Number(obj.free) : NaN;
-    if (Number.isFinite(rawBuy) && Number.isFinite(rawFree) && rawBuy > 0 && rawFree >= 0) {
+    if (
+      Number.isInteger(rawBuy) &&
+      Number.isInteger(rawFree) &&
+      rawBuy > 0 &&
+      rawFree >= 0
+    ) {
       return { buy: rawBuy, free: rawFree };
     }
 
     const rawBase = obj.baseQuantity !== undefined ? Number(obj.baseQuantity) : NaN;
     const rawFreeQty = obj.freeQuantity !== undefined ? Number(obj.freeQuantity) : NaN;
-    if (Number.isFinite(rawBase) && Number.isFinite(rawFreeQty) && rawBase > 0 && rawFreeQty >= 0) {
+    if (
+      Number.isInteger(rawBase) &&
+      Number.isInteger(rawFreeQty) &&
+      rawBase > 0 &&
+      rawFreeQty >= 0
+    ) {
       return { buy: rawBase, free: rawFreeQty };
     }
 
@@ -223,6 +234,12 @@ export function calculateCommercialMetrics(
       : 0;
   const isProfit = profit >= 0;
 
+  const roundedProfitPerUnit = roundTo(profitPerUnit, 2);
+  const formattedProfit =
+    roundedProfitPerUnit < 0
+      ? `-₹${Math.abs(roundedProfitPerUnit).toFixed(2)}`
+      : `₹${roundedProfitPerUnit.toFixed(2)}`;
+
   return {
     sellingPrice: maxPrice,
     profitPerUnit,
@@ -237,7 +254,7 @@ export function calculateCommercialMetrics(
     freeQuantity,
     sellableQuantity,
     formattedSellingPrice: `₹${roundTo(maxPrice, 2).toFixed(2)}`,
-    formattedProfit: `₹${roundTo(profitPerUnit, 2).toFixed(2)}`,
+    formattedProfit,
     formattedMargin: `${roundTo(marginPercent, 2).toFixed(2)}%`,
     formattedEffectivePurchaseRate: `₹${roundTo(effectivePurchaseRate, 2).toFixed(2)}`,
   };

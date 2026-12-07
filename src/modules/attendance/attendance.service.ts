@@ -238,24 +238,30 @@ export const getMonthlyAttendanceSummary = async (
     totalEstimatedPayroll += s.estimatedSalary;
   }
 
+  totalPayableDays = Number(totalPayableDays.toFixed(2));
+
   const attendancePercentage =
     totalExpectedWorkUnits > 0 ? Number(((totalActualWorkUnits / totalExpectedWorkUnits) * 100).toFixed(1)) : 100;
   const payablePercentage =
     totalWorkingDays > 0 ? Number(((totalPayableDays / totalWorkingDays) * 100).toFixed(1)) : 100;
 
-  // Today stats (IST business calendar)
+  // Today stats (IST business calendar). When querying the current IST month,
+  // reuse the already-fetched month records instead of running a duplicate DB query (OPT-03).
   const todayStr = getIstDateString(now);
   const todayDateUtc = parseDateStringToUTC(todayStr);
 
+  const isCurrentIstMonth = year === istNow.year && month === istNow.month;
   const todayRecords =
-    employeeIds.length > 0
-      ? await db.attendanceRecord.findMany({
-          where: {
-            userId: { in: employeeIds },
-            date: todayDateUtc,
-          },
-        })
-      : [];
+    employeeIds.length === 0
+      ? []
+      : isCurrentIstMonth
+        ? records.filter((rec) => formatDateToISO(rec.date) === todayStr)
+        : await db.attendanceRecord.findMany({
+            where: {
+              userId: { in: employeeIds },
+              date: todayDateUtc,
+            },
+          });
 
   let absentToday = 0;
   let halfDayToday = 0;
@@ -425,16 +431,22 @@ export const createOrUpdateAttendance = async (
   if (!user) {
     throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
   }
+  if (user.role !== undefined && user.role !== 'EMPLOYEE') {
+    throw new AppError(400, 'INVALID_ATTENDANCE_USER', 'Attendance can only be recorded for EMPLOYEE accounts');
+  }
+  if (user.active === false) {
+    throw new AppError(400, 'USER_INACTIVE', 'Cannot record attendance for an inactive employee');
+  }
 
   const dateUtc = parseDateStringToUTC(input.date);
 
-  // If status is PRESENT without explicit workUnits, without notes, and user is FULL_DAY,
-  // delete any existing exception to restore present-by-default architecture (preserves test 11).
+  // If status matches the employee's default shift without custom workUnits or notes,
+  // delete any existing exception row so stale notes are cleared and default architecture is restored (AUD-056).
+  const defaultStatus: AttendanceStatus = user.shiftType === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
   if (
-    input.status === 'PRESENT' &&
+    input.status === defaultStatus &&
     input.workUnits === undefined &&
-    !input.notes &&
-    user.shiftType === 'FULL_DAY'
+    !input.notes
   ) {
     await db.attendanceRecord.deleteMany({
       where: {
@@ -444,9 +456,9 @@ export const createOrUpdateAttendance = async (
     });
 
     return {
-      message: 'Attendance reset to default PRESENT',
+      message: `Attendance reset to default ${defaultStatus}`,
       record: null,
-      status: 'PRESENT',
+      status: defaultStatus,
     };
   }
 
@@ -456,6 +468,9 @@ export const createOrUpdateAttendance = async (
     workUnitsVal = 0;
   } else if (input.workUnits !== undefined && input.workUnits !== null) {
     workUnitsVal = Number(input.workUnits);
+    if (!Number.isFinite(workUnitsVal) || workUnitsVal <= 0) {
+      throw new AppError(400, 'INVALID_WORK_UNITS', 'workUnits must be greater than 0 for PRESENT or HALF_DAY');
+    }
   } else if (input.status === 'PRESENT') {
     workUnitsVal = 2;
   } else {
@@ -518,6 +533,9 @@ export const patchAttendance = async (
     // ABSENT and LEAVE never contribute nonzero work units
     workUnitsVal = 0;
   } else if (input.workUnits !== undefined) {
+    if (input.workUnits !== null && (!Number.isFinite(Number(input.workUnits)) || Number(input.workUnits) <= 0)) {
+      throw new AppError(400, 'INVALID_WORK_UNITS', 'workUnits must be greater than 0 for PRESENT or HALF_DAY');
+    }
     workUnitsVal = input.workUnits !== null ? Number(input.workUnits) : null;
   } else if (input.status === 'PRESENT') {
     workUnitsVal = 2;
@@ -563,15 +581,21 @@ export const deleteAttendance = async (
       throw new AppError(404, 'ATTENDANCE_RECORD_NOT_FOUND', 'Attendance record not found');
     }
 
+    const user = await db.user.findUnique({ where: { id: existing.userId } });
+    const defaultStatus = user?.shiftType === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
+
     await db.attendanceRecord.delete({
       where: { id: identifier.id },
     });
 
-    return { message: 'Attendance reset to default PRESENT' };
+    return { message: `Attendance reset to default ${defaultStatus}` };
   }
 
   if (identifier.userId && identifier.date) {
     const dateUtc = parseDateStringToUTC(identifier.date);
+    const user = await db.user.findUnique({ where: { id: identifier.userId } });
+    const defaultStatus = user?.shiftType === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
+
     await db.attendanceRecord.deleteMany({
       where: {
         userId: identifier.userId,
@@ -579,7 +603,7 @@ export const deleteAttendance = async (
       },
     });
 
-    return { message: 'Attendance reset to default PRESENT' };
+    return { message: `Attendance reset to default ${defaultStatus}` };
   }
 
   throw new AppError(400, 'INVALID_IDENTIFIER', 'Either record id or userId and date must be provided');

@@ -83,7 +83,9 @@ export interface CompositionSaltStore {
       Array<{
         id: string;
         compositionSaltLinks: Array<{
+          compositionSaltId?: string;
           compositionSalt: {
+            id?: string;
             amount: CompositionSalt['amount'];
             unit: $Enums.CompositionSaltUnit;
             salt: { id: string; name: string };
@@ -235,6 +237,40 @@ export const updateCompositionSalt = async (
       }
     }
 
+    if (input.saltId !== undefined && input.saltId !== existing.saltId && store.composition) {
+      const linkedForDupCheck = await store.composition.findMany({
+        where: {
+          compositionSaltLinks: {
+            some: { compositionSaltId: id },
+          },
+        },
+        include: {
+          compositionSaltLinks: {
+            include: {
+              compositionSalt: {
+                include: {
+                  salt: { select: { id: true, name: true } },
+                },
+              },
+            },
+          },
+        },
+      });
+      for (const comp of linkedForDupCheck) {
+        const hasConflictSalt = comp.compositionSaltLinks.some((link) => {
+          const linkCompSaltId = link.compositionSaltId ?? link.compositionSalt.id;
+          return linkCompSaltId !== id && link.compositionSalt.salt.id === input.saltId;
+        });
+        if (hasConflictSalt) {
+          throw new AppError(
+            400,
+            'DUPLICATE_SALT_IN_COMPOSITION',
+            'Updating this salt would create duplicate salts inside an existing composition',
+          );
+        }
+      }
+    }
+
     const record = await store.compositionSalt.update({
       where: { id },
       data: {
@@ -266,6 +302,7 @@ export const updateCompositionSalt = async (
         },
       });
 
+      const updatesToRun: Array<{ id: string; displayText: string }> = [];
       for (const comp of linkedCompositions) {
         const nextDisplayText = formatCompositionDisplayText(
           comp.compositionSaltLinks.map((link) => ({
@@ -276,11 +313,21 @@ export const updateCompositionSalt = async (
           })),
         );
         if (nextDisplayText) {
-          await store.composition.update({
-            where: { id: comp.id },
-            data: { displayText: nextDisplayText },
-          });
+          updatesToRun.push({ id: comp.id, displayText: nextDisplayText });
         }
+      }
+
+      const CHUNK_SIZE = 20;
+      for (let i = 0; i < updatesToRun.length; i += CHUNK_SIZE) {
+        const chunk = updatesToRun.slice(i, i + CHUNK_SIZE);
+        await Promise.all(
+          chunk.map((u) =>
+            store.composition!.update({
+              where: { id: u.id },
+              data: { displayText: u.displayText },
+            }),
+          ),
+        );
       }
     }
 

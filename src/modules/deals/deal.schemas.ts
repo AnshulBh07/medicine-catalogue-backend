@@ -1,32 +1,14 @@
 import { z } from 'zod';
 import { formatScheme } from '../../common/commercial.utils.js';
+import {
+  boundedPageQuery,
+  isValidDealDateString,
+  strictMoney,
+  strictPercent,
+} from '../../common/validation.utils.js';
 
-const hasMaxTwoDecimals = (value: number): boolean => {
-  const str = value.toString();
-  if (str.includes('e') || str.includes('E')) {
-    return Number(value.toFixed(2)) === value;
-  }
-  const parts = str.split('.');
-  return parts.length <= 1 || (parts[1] !== undefined && parts[1].length <= 2);
-};
-
-export const money = z.coerce
-  .number()
-  .finite()
-  .nonnegative()
-  .max(9999999999.99)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Value must have at most 2 decimal places',
-  });
-
-export const discountPercent = z.coerce
-  .number()
-  .finite()
-  .min(0)
-  .max(100)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Discount percent must have at most 2 decimal places',
-  });
+export const money = strictMoney();
+export const discountPercent = strictPercent('Discount percent');
 
 export const dealStatuses = ['PENDING', 'RECEIVED', 'CANCELLED'] as const;
 export type DealStatusType = (typeof dealStatuses)[number];
@@ -61,7 +43,7 @@ export const createDealSchema = z
     dealDate: z
       .string()
       .trim()
-      .refine((d) => !isNaN(Date.parse(d)), { message: 'Invalid deal date format' })
+      .refine(isValidDealDateString, { message: 'Invalid deal date format' })
       .transform((d) => new Date(d))
       .optional(),
     agreedMrp: money,
@@ -92,7 +74,7 @@ export const updateDealSchema = z
     dealDate: z
       .string()
       .trim()
-      .refine((d) => !isNaN(Date.parse(d)), { message: 'Invalid deal date format' })
+      .refine(isValidDealDateString, { message: 'Invalid deal date format' })
       .transform((d) => new Date(d))
       .optional(),
     agreedMrp: money.optional(),
@@ -138,7 +120,7 @@ export const listDealsSchema = z.object({
   search: z.string().trim().optional(),
   sortBy: z.enum(dealSortFields).default('dealDate').optional(),
   sortOrder: z.enum(sortOrders).default('desc').optional(),
-  page: z.coerce.number().int().min(1).default(1).optional(),
+  page: boundedPageQuery(),
   limit: z.coerce.number().int().min(1).max(100).default(50).optional(),
 });
 

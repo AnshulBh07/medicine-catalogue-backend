@@ -2,6 +2,7 @@ import { logger } from '../../lib/logger.js';
 import { NotificationService } from './notification.service.js';
 
 let schedulerTimer: NodeJS.Timeout | null = null;
+let inFlightRun: Promise<void> | null = null;
 
 export const runExpiryCheck = async (
   now: Date = new Date(),
@@ -36,7 +37,19 @@ export const runDealInactivityCheck = async (
 };
 
 export const runAllNotificationChecks = async (now: Date = new Date()): Promise<void> => {
-  await Promise.allSettled([runExpiryCheck(now), runDealInactivityCheck(now)]);
+  if (inFlightRun) {
+    logger.warn('Skipping overlapping notification scheduler tick while previous run is still active');
+    return inFlightRun;
+  }
+
+  const runPromise = (async () => {
+    await Promise.allSettled([runExpiryCheck(now), runDealInactivityCheck(now)]);
+  })().finally(() => {
+    inFlightRun = null;
+  });
+
+  inFlightRun = runPromise;
+  await runPromise;
 };
 
 export const startNotificationScheduler = (
@@ -59,10 +72,23 @@ export const startNotificationScheduler = (
   logger.info('Notification scheduler started');
 };
 
-export const stopNotificationScheduler = (): void => {
+export const stopNotificationScheduler = async (drainTimeoutMs: number = 5000): Promise<void> => {
   if (schedulerTimer) {
     clearInterval(schedulerTimer);
     schedulerTimer = null;
     logger.info('Notification scheduler stopped');
+  }
+
+  if (inFlightRun) {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      inFlightRun,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, drainTimeoutMs);
+        timer.unref?.();
+      }),
+    ]).finally(() => {
+      if (timer !== null) clearTimeout(timer);
+    });
   }
 };

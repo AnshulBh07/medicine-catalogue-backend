@@ -1,59 +1,21 @@
 import { $Enums } from '@prisma/client/index';
 import { z } from 'zod';
+import {
+  boundedJsonValue,
+  strictMoney,
+  strictPackQuantity,
+  strictPercent,
+  strictStrengthAmount,
+} from '../../common/validation.utils.js';
 
 const optionalText = (max: number) => z.string().trim().max(max).nullable().optional();
 const optionalUrl = (max = 2048) => z.string().trim().url().max(max).nullable().optional();
-const packQuantity = z.coerce.number().finite().positive().max(99999999.99);
-
-const hasMaxTwoDecimals = (value: number): boolean => {
-  const str = value.toString();
-  if (str.includes('e') || str.includes('E')) {
-    return Number(value.toFixed(2)) === value;
-  }
-  const parts = str.split('.');
-  return parts.length <= 1 || (parts[1] !== undefined && parts[1].length <= 2);
-};
-
-const money = z.coerce.number()
-  .finite()
-  .nonnegative()
-  .max(9999999999.99)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Value must have at most 2 decimal places',
-  });
-
-const discountPercent = z.coerce.number()
-  .finite()
-  .min(0)
-  .max(100)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Discount percent must have at most 2 decimal places',
-  });
-
-const gstPercent = z.coerce.number()
-  .finite()
-  .min(0)
-  .max(100)
-  .refine(hasMaxTwoDecimals, {
-    message: 'GST percent must have at most 2 decimal places',
-  });
-
-const jsonValue: z.ZodType<unknown> = z.lazy(() => z.union([
-  z.string(),
-  z.number().finite(),
-  z.boolean(),
-  z.array(jsonValue),
-  z.record(z.string(), jsonValue),
-]));
-
-const hasMaxThreeDecimals = (value: number): boolean => {
-  const str = value.toString();
-  if (str.includes('e') || str.includes('E')) {
-    return Number(value.toFixed(3)) === value;
-  }
-  const parts = str.split('.');
-  return parts.length <= 1 || (parts[1] !== undefined && parts[1].length <= 3);
-};
+const packQuantity = strictPackQuantity();
+const money = strictMoney();
+const discountPercent = strictPercent('Discount percent');
+const gstPercent = strictPercent('GST percent');
+const jsonValue: z.ZodType<unknown> = boundedJsonValue;
+const strengthAmount = strictStrengthAmount();
 
 const dateOnly = z
   .string()
@@ -83,15 +45,21 @@ const validateDateOrder = <T extends { manufacturingDate?: Date | null; expiryDa
 export const saltInputSchema = z
   .object({
     saltId: z.string().uuid().optional(),
-    name: z.string().trim().min(1).max(255).optional(),
-    saltName: z.string().trim().min(1).max(255).optional(),
-    amount: z.coerce.number()
-      .finite()
-      .positive()
-      .max(9999999.999)
-      .refine(hasMaxThreeDecimals, {
-        message: 'Strength amount must have at most 3 decimal places',
-      }),
+    name: z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .transform((v) => v.replace(/\s+/g, ' '))
+      .optional(),
+    saltName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(255)
+      .transform((v) => v.replace(/\s+/g, ' '))
+      .optional(),
+    amount: strengthAmount,
     unit: z.enum($Enums.CompositionSaltUnit),
   })
   .strict()
@@ -180,7 +148,13 @@ const medicineFields = {
   barcode: z.string().trim().max(100).transform((val) => (val === '' ? null : val)).nullable().optional(),
   prescriptionRequired: z.boolean(),
   manufacturerId: z.string().uuid().optional(),
-  manufacturerName: z.string().trim().min(1).max(255).optional(),
+  manufacturerName: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .transform((v) => v.replace(/\s+/g, ' '))
+    .optional(),
   mrId: z.string().uuid().nullable().optional(),
 };
 
@@ -226,6 +200,33 @@ export const createMedicineSchema = z
 
     if (data.manufacturingDate && data.expiryDate) {
       validateDateOrder(data as { manufacturingDate: Date; expiryDate: Date }, context);
+    }
+
+    if (data.batchNumber && !data.expiryDate && !data.firstBatch) {
+      context.addIssue({
+        code: 'custom',
+        path: ['expiryDate'],
+        message: 'Expiry date is required when batchNumber is provided',
+      });
+    }
+
+    const hasTopLevelCommercial =
+      data.purchaseRate !== undefined ||
+      data.discountPercent !== undefined ||
+      data.gstPercent !== undefined ||
+      data.scheme !== undefined ||
+      data.privateNotes !== undefined;
+    if (
+      hasTopLevelCommercial &&
+      !data.firstBatch &&
+      !data.commercialDetails &&
+      data.mrp === undefined
+    ) {
+      context.addIssue({
+        code: 'custom',
+        path: ['mrp'],
+        message: 'MRP is required when providing initial commercial details',
+      });
     }
 
     if (data.salts) validateDuplicateSalts(data.salts, context, 'salts');

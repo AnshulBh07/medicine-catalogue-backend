@@ -1,5 +1,7 @@
 import { Prisma, type DealStatus } from '@prisma/client';
 import { prisma } from '../../lib/prisma.js';
+import { logger } from '../../lib/logger.js';
+import { getIstDateString } from '../../common/date.utils.js';
 import { AppError } from '../../common/errors/app-error.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import type {
@@ -232,7 +234,7 @@ export const createDeal = async (
 
   let warning: string | undefined;
   if (existingPending) {
-    const formattedDate = existingPending.dealDate.toISOString().split('T')[0];
+    const formattedDate = getIstDateString(existingPending.dealDate);
     warning = `Note: An existing pending deal for ${medicine.name} with ${mr.name} is already on record (created on ${formattedDate}).`;
   }
 
@@ -257,8 +259,8 @@ export const createDeal = async (
       },
       { db },
     );
-  } catch {
-    // Notification failure should not fail transaction
+  } catch (err) {
+    logger.warn({ err, dealId: deal.id }, 'Failed to emit DEAL_CREATED notification');
   }
 
   return {
@@ -360,8 +362,15 @@ export const listDeals = async (
     ];
   }
 
-  const [deals, totalMatching, totalAll, pendingCount, receivedCount, cancelledCount] =
-    await Promise.all([
+  let deals: DealRecordWithRelations[];
+  let totalMatching = 0;
+  let totalAll = 0;
+  let pendingCount = 0;
+  let receivedCount = 0;
+  let cancelledCount = 0;
+
+  if (typeof db.deal.groupBy === 'function') {
+    const [fetchedDeals, groupedCounts] = await Promise.all([
       db.deal.findMany({
         where,
         include: dealInclude,
@@ -369,12 +378,46 @@ export const listDeals = async (
         skip,
         take: limit,
       }),
-      db.deal.count({ where }),
-      db.deal.count({ where: baseFilter }),
-      db.deal.count({ where: { ...baseFilter, status: 'PENDING' } }),
-      db.deal.count({ where: { ...baseFilter, status: 'RECEIVED' } }),
-      db.deal.count({ where: { ...baseFilter, status: 'CANCELLED' } }),
+      db.deal.groupBy({
+        by: ['status'],
+        where: baseFilter,
+        _count: { _all: true },
+      }),
     ]);
+    deals = fetchedDeals;
+    for (const row of groupedCounts) {
+      const count = row._count._all;
+      totalAll += count;
+      if (row.status === 'PENDING') pendingCount = count;
+      else if (row.status === 'RECEIVED') receivedCount = count;
+      else if (row.status === 'CANCELLED') cancelledCount = count;
+    }
+    if (!input.status || input.status === 'ALL') {
+      totalMatching = totalAll;
+    } else if (input.status === 'PENDING') {
+      totalMatching = pendingCount;
+    } else if (input.status === 'RECEIVED') {
+      totalMatching = receivedCount;
+    } else if (input.status === 'CANCELLED') {
+      totalMatching = cancelledCount;
+    }
+  } else {
+    [deals, totalMatching, totalAll, pendingCount, receivedCount, cancelledCount] =
+      await Promise.all([
+        db.deal.findMany({
+          where,
+          include: dealInclude,
+          orderBy,
+          skip,
+          take: limit,
+        }),
+        db.deal.count({ where }),
+        db.deal.count({ where: baseFilter }),
+        db.deal.count({ where: { ...baseFilter, status: 'PENDING' } }),
+        db.deal.count({ where: { ...baseFilter, status: 'RECEIVED' } }),
+        db.deal.count({ where: { ...baseFilter, status: 'CANCELLED' } }),
+      ]);
+  }
 
   return {
     deals: deals.map(toPublicDeal),
@@ -426,10 +469,11 @@ export const updateDeal = async (
     }
   }
 
+  let nextPhoneSnapshot: string | null | undefined = input.mrPhoneSnapshot;
   if (input.mrId && input.mrId !== existing.mrId) {
     const mr = await db.mR.findUnique({
       where: { id: input.mrId },
-      select: { id: true, active: true },
+      select: { id: true, active: true, phone: true },
     });
     if (!mr) {
       throw new AppError(404, 'NOT_FOUND', 'Medical representative not found');
@@ -437,27 +481,61 @@ export const updateDeal = async (
     if (!mr.active) {
       throw new AppError(409, 'INACTIVE_MR', 'Cannot assign an inactive medical representative to a deal');
     }
+    if (nextPhoneSnapshot === undefined) {
+      nextPhoneSnapshot = mr.phone ?? null;
+    }
   }
 
   const isStatusChanged = input.status !== undefined && input.status !== existing.status;
   const newStatusUpdatedAt = isStatusChanged ? new Date() : undefined;
 
-  const updated = await db.deal.update({
-    where: { id },
-    data: {
-      ...(input.medicineId !== undefined ? { medicineId: input.medicineId } : {}),
-      ...(input.mrId !== undefined ? { mrId: input.mrId } : {}),
-      ...(input.dealDate !== undefined ? { dealDate: input.dealDate } : {}),
-      ...(input.agreedMrp !== undefined ? { agreedMrp: input.agreedMrp } : {}),
-      ...(input.agreedScheme !== undefined ? { agreedScheme: input.agreedScheme } : {}),
-      ...(input.agreedBillDiscount !== undefined ? { agreedBillDiscount: input.agreedBillDiscount } : {}),
-      ...(input.mrPhoneSnapshot !== undefined ? { mrPhoneSnapshot: input.mrPhoneSnapshot } : {}),
-      ...(input.status !== undefined ? { status: input.status } : {}),
-      ...(newStatusUpdatedAt ? { statusUpdatedAt: newStatusUpdatedAt } : {}),
-      ...(input.notes !== undefined ? { notes: input.notes } : {}),
-    },
-    include: dealInclude,
-  });
+  const updateData = {
+    ...(input.medicineId !== undefined ? { medicineId: input.medicineId } : {}),
+    ...(input.mrId !== undefined ? { mrId: input.mrId } : {}),
+    ...(input.dealDate !== undefined ? { dealDate: input.dealDate } : {}),
+    ...(input.agreedMrp !== undefined ? { agreedMrp: input.agreedMrp } : {}),
+    ...(input.agreedScheme !== undefined ? { agreedScheme: input.agreedScheme } : {}),
+    ...(input.agreedBillDiscount !== undefined ? { agreedBillDiscount: input.agreedBillDiscount } : {}),
+    ...(nextPhoneSnapshot !== undefined ? { mrPhoneSnapshot: nextPhoneSnapshot } : {}),
+    ...(input.status !== undefined ? { status: input.status } : {}),
+    ...(newStatusUpdatedAt ? { statusUpdatedAt: newStatusUpdatedAt } : {}),
+    ...(input.notes !== undefined ? { notes: input.notes } : {}),
+  };
+
+  let updated: DealRecordWithRelations;
+  if (isStatusChanged && typeof db.deal.updateMany === 'function') {
+    const runAtomic = async (tx: typeof db): Promise<DealRecordWithRelations> => {
+      const result = await tx.deal.updateMany({
+        where: { id, status: existing.status },
+        data: updateData,
+      });
+      if (result.count === 0) {
+        throw new AppError(
+          409,
+          'INVALID_STATUS_TRANSITION',
+          'Deal status was concurrently modified and can no longer be transitioned',
+        );
+      }
+      const reloaded = await tx.deal.findUnique({
+        where: { id },
+        include: dealInclude,
+      });
+      if (!reloaded) {
+        throw new AppError(404, 'NOT_FOUND', 'Deal not found');
+      }
+      return reloaded;
+    };
+    updated =
+      typeof db.$transaction === 'function'
+        ? await db.$transaction((tx) => runAtomic(tx as unknown as typeof db))
+        : await runAtomic(db);
+  } else {
+    updated = await db.deal.update({
+      where: { id },
+      data: updateData,
+      include: dealInclude,
+    });
+  }
 
   if (isStatusChanged) {
     try {
@@ -508,8 +586,8 @@ export const updateDeal = async (
           { db },
         );
       }
-    } catch {
-      // Non-blocking notification
+    } catch (err) {
+      logger.warn({ err, dealId: updated.id }, 'Failed to emit deal update notification');
     }
   }
 
@@ -533,14 +611,43 @@ export const updateDealStatus = async (
   const isStatusChanged = status !== existing.status;
   const statusUpdatedAt = isStatusChanged ? new Date() : existing.statusUpdatedAt;
 
-  const updated = await db.deal.update({
-    where: { id },
-    data: {
-      status,
-      ...(isStatusChanged ? { statusUpdatedAt } : {}),
-    },
-    include: dealInclude,
-  });
+  let updated: DealRecordWithRelations;
+  if (isStatusChanged && typeof db.deal.updateMany === 'function') {
+    const runAtomic = async (tx: typeof db): Promise<DealRecordWithRelations> => {
+      const result = await tx.deal.updateMany({
+        where: { id, status: existing.status },
+        data: { status, statusUpdatedAt },
+      });
+      if (result.count === 0) {
+        throw new AppError(
+          409,
+          'INVALID_STATUS_TRANSITION',
+          'Deal status was concurrently modified and can no longer be transitioned',
+        );
+      }
+      const reloaded = await tx.deal.findUnique({
+        where: { id },
+        include: dealInclude,
+      });
+      if (!reloaded) {
+        throw new AppError(404, 'NOT_FOUND', 'Deal not found');
+      }
+      return reloaded;
+    };
+    updated =
+      typeof db.$transaction === 'function'
+        ? await db.$transaction((tx) => runAtomic(tx as unknown as typeof db))
+        : await runAtomic(db);
+  } else {
+    updated = await db.deal.update({
+      where: { id },
+      data: {
+        status,
+        ...(isStatusChanged ? { statusUpdatedAt } : {}),
+      },
+      include: dealInclude,
+    });
+  }
 
   if (isStatusChanged) {
     try {
@@ -591,8 +698,8 @@ export const updateDealStatus = async (
           { db },
         );
       }
-    } catch {
-      // Non-blocking notification
+    } catch (err) {
+      logger.warn({ err, dealId: updated.id }, 'Failed to emit deal status notification');
     }
   }
 
@@ -613,6 +720,12 @@ export const deleteDeal = async (
   await db.deal.delete({
     where: { id },
   });
+
+  try {
+    await NotificationService.resolveOrSupersede('MEDICINE_DEAL', id, ['DEAL_INACTIVE_30_DAYS'], db);
+  } catch (err) {
+    logger.warn({ err, dealId: id }, 'Failed to resolve deal notifications on delete');
+  }
 
   return { message: 'Deal deleted successfully', id };
 };

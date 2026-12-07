@@ -26,6 +26,38 @@ if (requestedEnvironment !== 'test') {
 
 const defaultDevCorsOrigins = 'http://localhost:8081,http://127.0.0.1:8081';
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_GEMINI_TIMEOUT_MS = 15_000;
+export const DEFAULT_GEMINI_MAX_CONCURRENT = 2;
+
+const emptyStringToUndefined = (value: unknown): unknown =>
+  typeof value === 'string' && value.trim() === '' ? undefined : value;
+
+const booleanFlagSchema = (defaultValue: boolean) =>
+  z
+    .union([z.boolean(), z.string()])
+    .optional()
+    .transform((value, ctx) => {
+      if (value === undefined) {
+        return defaultValue;
+      }
+      if (typeof value === 'boolean') {
+        return value;
+      }
+      const normalized = value.trim().toLowerCase();
+      if (normalized === '' || normalized === 'false' || normalized === '0') {
+        return false;
+      }
+      if (normalized === 'true' || normalized === '1') {
+        return true;
+      }
+      ctx.addIssue({
+        code: 'custom',
+        message: 'must be a boolean ("true" or "false")',
+      });
+      return z.NEVER;
+    });
+
 export const environmentSchema = z
   .object({
     NODE_ENV: z
@@ -45,24 +77,63 @@ export const environmentSchema = z
       .default('7d'),
     CORS_ORIGINS: z
       .string()
-      .default(requestedEnvironment === 'production' ? '' : defaultDevCorsOrigins)
-      .transform((value) =>
-        value
-          .split(',')
-          .map((origin) => origin.trim())
-          .filter((origin) => origin.length > 0),
-      ),
+      .optional(),
     R2_ACCOUNT_ID: z.string().trim().optional(),
     R2_ACCESS_KEY_ID: z.string().trim().optional(),
     R2_SECRET_ACCESS_KEY: z.string().trim().optional(),
     R2_BUCKET_NAME: z.string().trim().optional(),
     R2_ENDPOINT: z.string().trim().optional(),
     R2_PUBLIC_URL: z.string().trim().optional(),
+    GEMINI_OCR_ENABLED: booleanFlagSchema(false),
+    GEMINI_API_KEY: z.preprocess(emptyStringToUndefined, z.string().trim().optional()),
+    GEMINI_MODEL: z.preprocess(
+      emptyStringToUndefined,
+      z.string().trim().min(1, 'GEMINI_MODEL must not be empty').default(DEFAULT_GEMINI_MODEL),
+    ),
+    GEMINI_TIMEOUT_MS: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce
+        .number()
+        .int('GEMINI_TIMEOUT_MS must be an integer')
+        .min(100, 'GEMINI_TIMEOUT_MS must be at least 100ms')
+        .max(120_000, 'GEMINI_TIMEOUT_MS must not exceed 120000ms')
+        .default(DEFAULT_GEMINI_TIMEOUT_MS),
+    ),
+    GEMINI_MAX_CONCURRENT: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce
+        .number()
+        .int('GEMINI_MAX_CONCURRENT must be an integer')
+        .min(1, 'GEMINI_MAX_CONCURRENT must be at least 1')
+        .max(20, 'GEMINI_MAX_CONCURRENT must not exceed 20')
+        .default(DEFAULT_GEMINI_MAX_CONCURRENT),
+    ),
   })
-  .transform((data) => ({
-    ...data,
-    HOST: data.HOST || (data.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0'),
-  }));
+  .superRefine((data, ctx) => {
+    if (data.GEMINI_OCR_ENABLED && !data.GEMINI_API_KEY) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['GEMINI_API_KEY'],
+        message: 'GEMINI_API_KEY is required when GEMINI_OCR_ENABLED is true',
+      });
+    }
+  })
+  .transform((data) => {
+    const rawCors =
+      data.CORS_ORIGINS !== undefined
+        ? data.CORS_ORIGINS
+        : data.NODE_ENV === 'production'
+          ? ''
+          : defaultDevCorsOrigins;
+    return {
+      ...data,
+      CORS_ORIGINS: rawCors
+        .split(',')
+        .map((origin) => origin.trim())
+        .filter((origin) => origin.length > 0),
+      HOST: data.HOST || (data.NODE_ENV === 'production' ? '127.0.0.1' : '0.0.0.0'),
+    };
+  });
 
 export const parseEnvironment = (raw: Record<string, unknown> = process.env) => {
   const payload = {
@@ -110,6 +181,11 @@ export const parseEnvironment = (raw: Record<string, unknown> = process.env) => 
       raw.IMAGE_BASE_URL ??
       raw.PUBLIC_IMAGE_URL ??
       raw.PUBLIC_URL,
+    GEMINI_OCR_ENABLED: raw.GEMINI_OCR_ENABLED,
+    GEMINI_API_KEY: raw.GEMINI_API_KEY,
+    GEMINI_MODEL: raw.GEMINI_MODEL,
+    GEMINI_TIMEOUT_MS: raw.GEMINI_TIMEOUT_MS,
+    GEMINI_MAX_CONCURRENT: raw.GEMINI_MAX_CONCURRENT,
   };
 
   const parsed = environmentSchema.safeParse(payload);

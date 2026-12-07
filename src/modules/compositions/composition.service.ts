@@ -116,8 +116,12 @@ const resolveSaltsToCompositionSalts = async (
         select: { id: true, name: true, active: true },
       });
       if (!saltRecord) {
-        saltRecord = await tx.salt.create({
-          data: { name: normalizedName, active: true },
+        await tx.salt.createMany({
+          data: [{ name: normalizedName, active: true }],
+          skipDuplicates: true,
+        });
+        saltRecord = await tx.salt.findFirst({
+          where: { name: { equals: normalizedName, mode: 'insensitive' } },
           select: { id: true, name: true, active: true },
         });
       }
@@ -282,6 +286,18 @@ export const createComposition = async (
         throw new AppError(409, 'INACTIVE_SALT_REFERENCE', 'Composition cannot reference a deactivated salt');
       }
 
+      const seenSaltIds = new Set<string>();
+      for (const cs of existingCompSalts) {
+        if (seenSaltIds.has(cs.salt.id)) {
+          throw new AppError(
+            400,
+            'DUPLICATE_SALT_IN_COMPOSITION',
+            `Duplicate salt '${cs.salt.name}' provided in composition. Each salt in a composition must be unique`,
+          );
+        }
+        seenSaltIds.add(cs.salt.id);
+      }
+
       compositionSaltIds = input.compositionSaltIds;
       saltStrengthItems = existingCompSalts.map((cs) => ({
         saltId: cs.salt.id,
@@ -388,6 +404,18 @@ export const updateComposition = async (
         throw new AppError(409, 'INACTIVE_SALT_REFERENCE', 'Composition cannot reference a deactivated salt');
       }
 
+      const seenSaltIds = new Set<string>();
+      for (const cs of existingCompSalts) {
+        if (seenSaltIds.has(cs.salt.id)) {
+          throw new AppError(
+            400,
+            'DUPLICATE_SALT_IN_COMPOSITION',
+            `Duplicate salt '${cs.salt.name}' provided in composition. Each salt in a composition must be unique`,
+          );
+        }
+        seenSaltIds.add(cs.salt.id);
+      }
+
       compositionSaltIds = input.compositionSaltIds;
       saltStrengthItems = existingCompSalts.map((cs) => ({
         saltId: cs.salt.id,
@@ -403,6 +431,29 @@ export const updateComposition = async (
     }
 
     if (compositionSaltIds) {
+      // Prevent updateComposition from creating a duplicate composition formula
+      const candidateCompositions = await tx.composition.findMany({
+        where: {
+          id: { not: id },
+          compositionSaltLinks: {
+            some: { compositionSaltId: { in: compositionSaltIds } },
+          },
+        },
+        include: {
+          compositionSaltLinks: { select: { compositionSaltId: true } },
+        },
+      });
+
+      const duplicateComp = candidateCompositions.find((c) => {
+        if (c.compositionSaltLinks.length !== compositionSaltIds.length) return false;
+        const linked = new Set(c.compositionSaltLinks.map((l) => l.compositionSaltId));
+        return compositionSaltIds.every((csId) => linked.has(csId));
+      });
+
+      if (duplicateComp) {
+        throw duplicateCompositionError();
+      }
+
       await tx.compositionCompositionSalt.deleteMany({
         where: { compositionId: id },
       });

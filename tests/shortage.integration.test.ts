@@ -427,20 +427,27 @@ describe('Daily Shortage Notebook Integration Tests', () => {
       await prisma.medicine.delete({ where: { id: medCurrentQty.id } });
     });
 
-    it('9d. rejects non-positive or invalid currentQuantity with 400', async () => {
-      const res1 = await request(app)
+    it('9d. accepts currentQuantity 0 (out of stock) and rejects negative currentQuantity with 400', async () => {
+      const zeroStockDate = '2099-12-30';
+      const resZero = await request(app)
         .post('/api/v1/shortages')
         .set('Authorization', `Bearer ${employeeToken}`)
         .send({
           medicineId: testMedicine1Id,
-          date: testDate,
+          date: zeroStockDate,
           quantity: 10,
           currentQuantity: 0,
         });
 
-      expect(res1.status).toBe(400);
+      expect(resZero.status).toBe(201);
+      expect(resZero.body.shortageItem.currentQuantity).toBe(0);
 
-      const res2 = await request(app)
+      // Cleanup created zero-stock record
+      await prisma.shortageItem.deleteMany({
+        where: { id: resZero.body.shortageItem.id },
+      });
+
+      const resNegative = await request(app)
         .post('/api/v1/shortages')
         .set('Authorization', `Bearer ${employeeToken}`)
         .send({
@@ -450,7 +457,7 @@ describe('Daily Shortage Notebook Integration Tests', () => {
           currentQuantity: -5,
         });
 
-      expect(res2.status).toBe(400);
+      expect(resNegative.status).toBe(400);
     });
   });
 

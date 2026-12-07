@@ -1,46 +1,14 @@
-import { Prisma } from '@prisma/client/index';
 import { z } from 'zod';
+import {
+  boundedJsonValue,
+  strictMoney,
+  strictPercent,
+} from '../../common/validation.utils.js';
 
-const hasMaxTwoDecimals = (value: number): boolean => {
-  const str = value.toString();
-  if (str.includes('e') || str.includes('E')) {
-    return Number(value.toFixed(2)) === value;
-  }
-  const parts = str.split('.');
-  return parts.length <= 1 || (parts[1] !== undefined && parts[1].length <= 2);
-};
-
-const money = z.coerce.number()
-  .finite()
-  .nonnegative()
-  .max(9999999999.99)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Value must have at most 2 decimal places',
-  });
-
-const discountPercent = z.coerce.number()
-  .finite()
-  .min(0)
-  .max(100)
-  .refine(hasMaxTwoDecimals, {
-    message: 'Discount percent must have at most 2 decimal places',
-  });
-
-const gstPercent = z.coerce.number()
-  .finite()
-  .min(0)
-  .max(100)
-  .refine(hasMaxTwoDecimals, {
-    message: 'GST percent must have at most 2 decimal places',
-  });
-
-const jsonValue: z.ZodType<Prisma.InputJsonValue> = z.lazy(() => z.union([
-  z.string(),
-  z.number().finite(),
-  z.boolean(),
-  z.array(jsonValue),
-  z.record(z.string(), jsonValue),
-]));
+const money = strictMoney();
+const discountPercent = strictPercent('Discount percent');
+const gstPercent = strictPercent('GST percent');
+const jsonValue = boundedJsonValue;
 
 export const commercialDetailsMedicineIdSchema = z.object({
   medicineId: z.string().uuid(),
@@ -56,7 +24,7 @@ const commercialDetailsBaseFields = {
   discountPercent,
   gstPercent,
   scheme: jsonValue.nullable().optional(),
-  privateNotes: z.string().trim().nullable().optional(),
+  privateNotes: z.string().trim().max(100000).nullable().optional(),
 };
 
 export const createCommercialDetailsSchema = z

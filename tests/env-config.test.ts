@@ -111,4 +111,64 @@ describe('Environment Configuration & Validation', () => {
     expect(parsed.R2_ENDPOINT).toBe('https://cf-alt-acc.r2.cloudflarestorage.com');
     expect(parsed.R2_PUBLIC_URL).toBe('https://cdn.example.com');
   });
+
+  it('keeps Gemini OCR disabled by default and allows backend startup without GEMINI_API_KEY', () => {
+    const parsed = parseEnvironment(validBaseEnv);
+    expect(parsed.GEMINI_OCR_ENABLED).toBe(false);
+    expect(parsed.GEMINI_API_KEY).toBeUndefined();
+    expect(parsed.GEMINI_MODEL).toBe('gemini-3.5-flash-lite');
+    expect(parsed.GEMINI_TIMEOUT_MS).toBe(15000);
+    expect(parsed.GEMINI_MAX_CONCURRENT).toBe(2);
+  });
+
+  it('requires GEMINI_API_KEY when GEMINI_OCR_ENABLED is true', () => {
+    const invalidEnv = {
+      ...validBaseEnv,
+      GEMINI_OCR_ENABLED: 'true',
+      GEMINI_API_KEY: '',
+    };
+    expect(() => parseEnvironment(invalidEnv)).toThrowError(
+      /GEMINI_API_KEY is required when GEMINI_OCR_ENABLED is true/,
+    );
+  });
+
+  it('parses explicit Gemini configuration without exposing GEMINI_API_KEY in validation errors', () => {
+    const enabledValid = parseEnvironment({
+      ...validBaseEnv,
+      GEMINI_OCR_ENABLED: 'true',
+      GEMINI_API_KEY: 'test-gemini-key-placeholder',
+      GEMINI_MODEL: 'gemini-3.5-flash-lite',
+      GEMINI_TIMEOUT_MS: '12000',
+      GEMINI_MAX_CONCURRENT: '3',
+    });
+
+    expect(enabledValid.GEMINI_OCR_ENABLED).toBe(true);
+    expect(enabledValid.GEMINI_API_KEY).toBe('test-gemini-key-placeholder');
+    expect(enabledValid.GEMINI_MODEL).toBe('gemini-3.5-flash-lite');
+    expect(enabledValid.GEMINI_TIMEOUT_MS).toBe(12000);
+    expect(enabledValid.GEMINI_MAX_CONCURRENT).toBe(3);
+
+    try {
+      parseEnvironment({
+        ...validBaseEnv,
+        GEMINI_OCR_ENABLED: 'true',
+        GEMINI_API_KEY: 'super-secret-gemini-key-do-not-expose',
+        GEMINI_TIMEOUT_MS: 'not-a-number',
+      });
+      expect.unreachable('Should have thrown validation error');
+    } catch (err) {
+      const message = (err as Error).message;
+      expect(message).not.toContain('super-secret-gemini-key-do-not-expose');
+      expect(message).toContain('GEMINI_TIMEOUT_MS');
+    }
+  });
+
+  it('rejects invalid GEMINI_OCR_ENABLED boolean strings', () => {
+    expect(() =>
+      parseEnvironment({
+        ...validBaseEnv,
+        GEMINI_OCR_ENABLED: 'enabled-maybe',
+      }),
+    ).toThrowError(/GEMINI_OCR_ENABLED/);
+  });
 });

@@ -216,30 +216,30 @@ export const createMr = async (
 ): Promise<PublicMr> => {
   const uniqueIds = input.medicineIds ? [...new Set(input.medicineIds)] : [];
 
-  if (uniqueIds.length > 0) {
-    const existingMedicines = await prisma.medicine.findMany({
-      where: { id: { in: uniqueIds } },
-      include: { mr: { select: { id: true, name: true } } },
-    });
-
-    if (existingMedicines.length !== uniqueIds.length) {
-      throw new AppError(404, 'MEDICINE_NOT_FOUND', 'One or more specified medicines do not exist');
-    }
-
-    // Check for conflict with other MR assignments
-    const conflicting = existingMedicines.filter((m) => m.mrId !== null);
-    if (conflicting.length > 0 && !input.allowReassign) {
-      const firstConflict = conflicting[0]!;
-      throw new AppError(
-        409,
-        'ASSIGNMENT_CONFLICT',
-        `Medicine '${firstConflict.name}' is already assigned to representative '${firstConflict.mr?.name || 'another representative'}'.`,
-      );
-    }
-  }
-
   try {
     const createdMr = await prisma.$transaction(async (tx) => {
+      if (uniqueIds.length > 0) {
+        const existingMedicines = await tx.medicine.findMany({
+          where: { id: { in: uniqueIds } },
+          include: { mr: { select: { id: true, name: true } } },
+        });
+
+        if (existingMedicines.length !== uniqueIds.length) {
+          throw new AppError(404, 'MEDICINE_NOT_FOUND', 'One or more specified medicines do not exist');
+        }
+
+        // Check for conflict with other MR assignments inside transaction (AUD-041)
+        const conflicting = existingMedicines.filter((m) => m.mrId !== null);
+        if (conflicting.length > 0 && !input.allowReassign) {
+          const firstConflict = conflicting[0]!;
+          throw new AppError(
+            409,
+            'ASSIGNMENT_CONFLICT',
+            `Medicine '${firstConflict.name}' is already assigned to representative '${firstConflict.mr?.name || 'another representative'}'.`,
+          );
+        }
+      }
+
       const mr = await tx.mR.create({
         data: {
           name: input.name,
@@ -412,7 +412,7 @@ export const getMrMedicines = async (
       manufacturer: { select: { id: true, name: true } },
       mr: { select: { id: true, name: true, company: true, phone: true } },
       batches: {
-        orderBy: { createdAt: 'desc' as const },
+        orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
         take: 1,
         include: {
           commercialDetails: { select: { mrp: true } },
@@ -456,35 +456,38 @@ export const assignMrMedicines = async (
   mrId: string,
   input: AssignMrMedicinesInput,
 ): Promise<{ medicines: PublicMedicine[]; count: number }> => {
-  const mr = await prisma.mR.findUnique({ where: { id: mrId } });
-  if (!mr) throw mrNotFound();
-
   const uniqueIds = [...new Set(input.medicineIds)];
 
-  if (uniqueIds.length > 0) {
-    const existingMedicines = await prisma.medicine.findMany({
-      where: { id: { in: uniqueIds } },
-      include: { mr: { select: { id: true, name: true } } },
-    });
-
-    if (existingMedicines.length !== uniqueIds.length) {
-      throw new AppError(404, 'MEDICINE_NOT_FOUND', 'One or more specified medicines do not exist');
-    }
-
-    // Check for conflict with other MR assignments
-    const conflicting = existingMedicines.filter((m) => m.mrId && m.mrId !== mrId);
-    if (conflicting.length > 0 && !input.allowReassign) {
-      const firstConflict = conflicting[0]!;
-      throw new AppError(
-        409,
-        'ASSIGNMENT_CONFLICT',
-        `Medicine '${firstConflict.name}' is already assigned to representative '${firstConflict.mr?.name || 'another representative'}'.`,
-      );
-    }
-  }
-
-  // Execute in transaction
+  // Execute validation + assignment atomically inside transaction (AUD-041)
   const updatedMedicines = await prisma.$transaction(async (tx) => {
+    const mr = await tx.mR.findUnique({ where: { id: mrId } });
+    if (!mr) throw mrNotFound();
+    if (!mr.active) {
+      throw new AppError(409, 'INACTIVE_MR', 'Cannot assign medicines to an inactive representative');
+    }
+
+    if (uniqueIds.length > 0) {
+      const existingMedicines = await tx.medicine.findMany({
+        where: { id: { in: uniqueIds } },
+        include: { mr: { select: { id: true, name: true } } },
+      });
+
+      if (existingMedicines.length !== uniqueIds.length) {
+        throw new AppError(404, 'MEDICINE_NOT_FOUND', 'One or more specified medicines do not exist');
+      }
+
+      // Check for conflict with other MR assignments
+      const conflicting = existingMedicines.filter((m) => m.mrId && m.mrId !== mrId);
+      if (conflicting.length > 0 && !input.allowReassign) {
+        const firstConflict = conflicting[0]!;
+        throw new AppError(
+          409,
+          'ASSIGNMENT_CONFLICT',
+          `Medicine '${firstConflict.name}' is already assigned to representative '${firstConflict.mr?.name || 'another representative'}'.`,
+        );
+      }
+    }
+
     // 1. Unassign medicines previously assigned to this MR that are not in uniqueIds
     await tx.medicine.updateMany({
       where: {
@@ -510,7 +513,7 @@ export const assignMrMedicines = async (
         manufacturer: { select: { id: true, name: true } },
         mr: { select: { id: true, name: true, company: true, phone: true } },
         batches: {
-          orderBy: { createdAt: 'desc' as const },
+          orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
           take: 1,
           include: {
             commercialDetails: { select: { mrp: true } },

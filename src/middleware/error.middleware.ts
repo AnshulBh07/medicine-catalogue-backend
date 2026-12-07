@@ -19,6 +19,9 @@ export const errorMiddleware: ErrorRequestHandler = (error, _request, response, 
   }
 
   if (error instanceof AppError) {
+    if (error.statusCode >= 500) {
+      logger.error({ err: error, code: error.code, statusCode: error.statusCode }, 'Server AppError');
+    }
     response.status(error.statusCode).json({
       error: {
         code: error.code,
@@ -94,11 +97,42 @@ export const errorMiddleware: ErrorRequestHandler = (error, _request, response, 
       return;
     }
 
+    if (error.code === 'P2000') {
+      response.status(400).json({
+        error: {
+          code: 'VALUE_TOO_LONG',
+          message: 'One or more provided values exceed maximum allowed length',
+        },
+      });
+      return;
+    }
+
+    if (error.code === 'P2004' || error.code === 'P2020') {
+      response.status(400).json({
+        error: {
+          code: 'INVALID_VALUE',
+          message: 'One or more provided values are out of allowed database range',
+        },
+      });
+      return;
+    }
+
     if (error.code === 'P2023') {
       response.status(400).json({
         error: {
           code: 'INVALID_IDENTIFIER',
           message: 'Invalid identifier format',
+        },
+      });
+      return;
+    }
+
+    if (error.code === 'P2028' || error.code === 'P2034') {
+      logger.warn({ err: error, prismaCode: error.code }, 'Transient database transaction conflict/timeout');
+      response.status(503).json({
+        error: {
+          code: 'DATABASE_BUSY',
+          message: 'Database is temporarily busy. Please retry your request.',
         },
       });
       return;

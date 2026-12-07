@@ -11,6 +11,7 @@ import {
 } from './manufacturer.controller.js';
 import {
   createManufacturerSchema,
+  deleteManufacturerQuerySchema,
   listManufacturersSchema,
   manufacturerIdSchema,
   updateManufacturerSchema,
@@ -40,5 +41,6 @@ manufacturersRouter.delete(
   authenticate,
   requireRole('ADMIN'),
   validateParams(manufacturerIdSchema),
+  validateQuery(deleteManufacturerQuerySchema),
   deactivateManufacturerController,
 );

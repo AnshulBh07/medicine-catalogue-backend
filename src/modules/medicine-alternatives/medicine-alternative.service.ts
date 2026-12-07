@@ -1,5 +1,6 @@
 import type { MedicineForm } from '@prisma/client';
 import { AppError } from '../../common/errors/app-error.js';
+import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import type {
@@ -235,11 +236,15 @@ export class MedicineAlternativeService {
       throw new AppError(404, 'NOT_FOUND', 'Source medicine not found or inactive');
     }
 
-    // 2. Check if source medicine already has alternatives configured
-    const existingCount = await db.medicineAlternative.count({
-      where: { sourceMedicineId: input.sourceMedicineId },
+    // 2. Check if source medicine already has ACTIVE alternatives configured (AUD-018:
+    // soft-deleted/inactive target links must not permanently lock out creating new alternatives)
+    const existingActiveCount = await db.medicineAlternative.count({
+      where: {
+        sourceMedicineId: input.sourceMedicineId,
+        alternativeMedicine: { active: true },
+      },
     });
-    if (existingCount > 0) {
+    if (existingActiveCount > 0) {
       throw new AppError(
         409,
         'CONFLICT',
@@ -264,8 +269,39 @@ export class MedicineAlternativeService {
       );
     }
 
-    // 4. Create in transaction
+    // 3b. Block circular / chained recommendations (AUD-044):
+    // - No selected alternative may itself be marked "Do Not Use" with active alternatives
+    // - Source medicine may not already be listed as an approved alternative of a selected alternative
+    const conflictingLinks = await db.medicineAlternative.findMany({
+      where: {
+        OR: [
+          {
+            sourceMedicineId: { in: uniqueAlternativeIds },
+            alternativeMedicine: { active: true },
+          },
+          {
+            sourceMedicineId: { in: uniqueAlternativeIds },
+            alternativeMedicineId: input.sourceMedicineId,
+          },
+        ],
+      },
+      select: { sourceMedicineId: true, alternativeMedicineId: true },
+      take: 1,
+    });
+    if (conflictingLinks.length > 0) {
+      throw new AppError(
+        400,
+        'CIRCULAR_OR_CHAINED_ALTERNATIVE',
+        'Selected alternative medicine is itself marked as Do Not Use or creates a circular recommendation.',
+      );
+    }
+
+    // 4. Create in transaction (cleaning up any orphaned links to inactive medicines first)
     const createdItems = await db.$transaction(async (tx) => {
+      await tx.medicineAlternative.deleteMany({
+        where: { sourceMedicineId: input.sourceMedicineId },
+      });
+
       const items = [];
       for (const altId of uniqueAlternativeIds) {
         const item = await tx.medicineAlternative.create({
@@ -287,22 +323,26 @@ export class MedicineAlternativeService {
     // 5. Send exactly one notification to all active users
     const altNames = altMedicines.map((m) => m.name);
     try {
-      await NotificationService.createForRole('ALL', {
-        type: 'MEDICINE_ALTERNATIVE_CREATED',
-        priority: 'UPDATE',
-        title: 'Medicine Alternative Added',
-        message: `Do Not Use: ${sourceMedicine.name} → Approved Alternative(s): ${altNames.join(', ')}`,
-        entityType: 'MEDICINE_ALTERNATIVE',
-        entityId: input.sourceMedicineId,
-        metadata: {
-          sourceMedicineId: input.sourceMedicineId,
-          sourceMedicineName: sourceMedicine.name,
-          alternativeMedicineIds: input.alternativeMedicineIds,
-          alternativeMedicineNames: altNames,
+      await NotificationService.createForRole(
+        'ALL',
+        {
+          type: 'MEDICINE_ALTERNATIVE_CREATED',
+          priority: 'UPDATE',
+          title: 'Medicine Alternative Added',
+          message: `Do Not Use: ${sourceMedicine.name} → Approved Alternative(s): ${altNames.join(', ')}`,
+          entityType: 'MEDICINE_ALTERNATIVE',
+          entityId: input.sourceMedicineId,
+          metadata: {
+            sourceMedicineId: input.sourceMedicineId,
+            sourceMedicineName: sourceMedicine.name,
+            alternativeMedicineIds: uniqueAlternativeIds,
+            alternativeMedicineNames: altNames,
+          },
         },
-      });
-    } catch {
-      // Non-blocking notification error logging
+        { db },
+      );
+    } catch (err) {
+      logger.warn({ err, sourceMedicineId: input.sourceMedicineId }, 'Failed to emit MEDICINE_ALTERNATIVE_CREATED notification');
     }
 
     const first = createdItems[0];
@@ -387,6 +427,31 @@ export class MedicineAlternativeService {
       );
     }
 
+    // 3b. Block circular / chained recommendations (AUD-044)
+    const conflictingLinks = await db.medicineAlternative.findMany({
+      where: {
+        OR: [
+          {
+            sourceMedicineId: { in: uniqueAlternativeIds },
+            alternativeMedicine: { active: true },
+          },
+          {
+            sourceMedicineId: { in: uniqueAlternativeIds },
+            alternativeMedicineId: sourceMedicineId,
+          },
+        ],
+      },
+      select: { sourceMedicineId: true, alternativeMedicineId: true },
+      take: 1,
+    });
+    if (conflictingLinks.length > 0) {
+      throw new AppError(
+        400,
+        'CIRCULAR_OR_CHAINED_ALTERNATIVE',
+        'Selected alternative medicine is itself marked as Do Not Use or creates a circular recommendation.',
+      );
+    }
+
     // 4. Update atomically in transaction
     const createdItems = await db.$transaction(async (tx) => {
       await tx.medicineAlternative.deleteMany({
@@ -414,22 +479,26 @@ export class MedicineAlternativeService {
     // 5. Send notification
     const altNames = altMedicines.map((m) => m.name);
     try {
-      await NotificationService.createForRole('ALL', {
-        type: 'MEDICINE_ALTERNATIVE_UPDATED',
-        priority: 'UPDATE',
-        title: 'Medicine Alternative Updated',
-        message: `Updated approved alternatives for ${sourceMedicine.name}: ${altNames.join(', ')}`,
-        entityType: 'MEDICINE_ALTERNATIVE',
-        entityId: sourceMedicineId,
-        metadata: {
-          sourceMedicineId,
-          sourceMedicineName: sourceMedicine.name,
-          alternativeMedicineIds: input.alternativeMedicineIds,
-          alternativeMedicineNames: altNames,
+      await NotificationService.createForRole(
+        'ALL',
+        {
+          type: 'MEDICINE_ALTERNATIVE_UPDATED',
+          priority: 'UPDATE',
+          title: 'Medicine Alternative Updated',
+          message: `Updated approved alternatives for ${sourceMedicine.name}: ${altNames.join(', ')}`,
+          entityType: 'MEDICINE_ALTERNATIVE',
+          entityId: sourceMedicineId,
+          metadata: {
+            sourceMedicineId,
+            sourceMedicineName: sourceMedicine.name,
+            alternativeMedicineIds: uniqueAlternativeIds,
+            alternativeMedicineNames: altNames,
+          },
         },
-      });
-    } catch {
-      // Non-blocking
+        { db },
+      );
+    } catch (err) {
+      logger.warn({ err, sourceMedicineId }, 'Failed to emit MEDICINE_ALTERNATIVE_UPDATED notification');
     }
 
     const first = createdItems[0];
@@ -471,8 +540,9 @@ export class MedicineAlternativeService {
   static async deleteAlternatives(
     _userId: string,
     sourceMedicineId: string,
+    db: typeof prisma = prisma,
   ): Promise<{ success: boolean; message: string }> {
-    const existing = await prisma.medicineAlternative.findFirst({
+    const existing = await db.medicineAlternative.findFirst({
       where: { sourceMedicineId },
       include: {
         sourceMedicine: { select: { name: true } },
@@ -485,25 +555,29 @@ export class MedicineAlternativeService {
 
     const sourceMedicineName = existing.sourceMedicine.name;
 
-    await prisma.medicineAlternative.deleteMany({
+    await db.medicineAlternative.deleteMany({
       where: { sourceMedicineId },
     });
 
     try {
-      await NotificationService.createForRole('ALL', {
-        type: 'MEDICINE_ALTERNATIVE_DELETED',
-        priority: 'UPDATE',
-        title: 'Medicine Alternative Removed',
-        message: `Alternative recommendations removed for ${sourceMedicineName}`,
-        entityType: 'MEDICINE_ALTERNATIVE',
-        entityId: sourceMedicineId,
-        metadata: {
-          sourceMedicineId,
-          sourceMedicineName,
+      await NotificationService.createForRole(
+        'ALL',
+        {
+          type: 'MEDICINE_ALTERNATIVE_DELETED',
+          priority: 'UPDATE',
+          title: 'Medicine Alternative Removed',
+          message: `Alternative recommendations removed for ${sourceMedicineName}`,
+          entityType: 'MEDICINE_ALTERNATIVE',
+          entityId: sourceMedicineId,
+          metadata: {
+            sourceMedicineId,
+            sourceMedicineName,
+          },
         },
-      });
-    } catch {
-      // Non-blocking
+        { db },
+      );
+    } catch (err) {
+      logger.warn({ err, sourceMedicineId }, 'Failed to emit MEDICINE_ALTERNATIVE_DELETED notification');
     }
 
     return { success: true, message: 'Medicine alternatives removed successfully' };

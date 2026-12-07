@@ -238,7 +238,18 @@ export const deleteManufacturer = async (
     );
   }
 
-  await db.manufacturer.delete({ where: { id } });
+  try {
+    await db.manufacturer.delete({ where: { id } });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2003') {
+      throw new AppError(
+        409,
+        'MANUFACTURER_IN_USE',
+        'This manufacturer cannot be deleted because it is associated with existing medicines. Deactivate the manufacturer instead to preserve catalogue records.',
+      );
+    }
+    throw error;
+  }
   return {
     success: true,
     deletedManufacturerId: id,

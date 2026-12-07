@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { strictStrengthAmount } from '../../common/validation.utils.js';
 
 const compositionSaltUnitEnum = z.enum([
   'MG',
@@ -19,7 +20,7 @@ const saltItemInputSchema = z.object({
     .max(255, 'Salt name cannot exceed 255 characters')
     .transform((v) => v.replace(/\s+/g, ' '))
     .optional(),
-  amount: z.coerce.number().positive('Salt amount must be greater than zero'),
+  amount: strictStrengthAmount(),
   unit: compositionSaltUnitEnum,
 }).refine((item) => Boolean(item.saltId || item.name), {
   message: 'Each salt must provide either a saltId or a name',
@@ -40,7 +41,7 @@ const compositionSaltIdsSchema = z
 export const createCompositionSchema = z
   .object({
     displayText: z.string().trim().min(1).max(2000).optional(),
-    description: z.string().trim().nullable().optional(),
+    description: z.string().trim().max(5000).nullable().optional(),
     compositionSaltIds: compositionSaltIdsSchema.optional(),
     salts: z.array(saltItemInputSchema).min(1, 'At least one salt must be provided').optional(),
   })
@@ -52,7 +53,7 @@ export const createCompositionSchema = z
 export const updateCompositionSchema = z
   .object({
     displayText: z.string().trim().min(1).max(2000).optional(),
-    description: z.string().trim().nullable().optional(),
+    description: z.string().trim().max(5000).nullable().optional(),
     active: z.boolean().optional(),
     compositionSaltIds: compositionSaltIdsSchema.optional(),
     salts: z.array(saltItemInputSchema).min(1).optional(),
