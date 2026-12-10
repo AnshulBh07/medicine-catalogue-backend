@@ -7,6 +7,7 @@ import {
   type AiDosageFormValue,
   type AiExtractedField,
   type AiExtractionFieldName,
+  type AiFieldStatus,
   type AiIngredientItem,
   type AiMedicinePackUnit,
   type AiMrpValue,
@@ -165,6 +166,56 @@ function sanitizeBaseField<T>(
   return field;
 }
 
+const DATE_INFERENCE_PATTERN =
+  /\b(?:extrapolat\w*|assum\w*\s+shelf\s*life|standard\s+shelf\s*life|calculat\w*\s+from\s+(?:mfg|manufacturing)|infer\w*\s+from\s+(?:mfg|manufacturing|batch))\b/i;
+
+function computeFieldStatus<T>(
+  fieldName: AiExtractionFieldName,
+  field: AiExtractedField<T>,
+  conflictFields: ReadonlySet<AiExtractionFieldName>,
+  ambiguityFields: ReadonlySet<AiExtractionFieldName>,
+): { status: AiFieldStatus; unavailableReason: string | null } {
+  if (conflictFields.has(fieldName)) {
+    return {
+      status: 'CONFLICT',
+      unavailableReason: field.ambiguityNote ?? 'Conflicting values detected across source images.',
+    };
+  }
+  if (field.certainty === 'UNREADABLE') {
+    return {
+      status: 'UNREADABLE',
+      unavailableReason:
+        field.ambiguityNote ?? 'Printed text was unreadable (faint, blurred, or glare-obscured).',
+    };
+  }
+  if (field.certainty === 'NOT_VISIBLE') {
+    return {
+      status: 'NOT_FOUND',
+      unavailableReason: field.ambiguityNote ?? 'Field was not visible in the provided photograph(s).',
+    };
+  }
+  if (field.value === null) {
+    return {
+      status: field.certainty === 'UNCERTAIN' ? 'AMBIGUOUS' : 'NOT_FOUND',
+      unavailableReason:
+        field.ambiguityNote ??
+        (field.certainty === 'UNCERTAIN'
+          ? 'Field was too uncertain to extract reliably.'
+          : 'Field was not found in the provided photograph(s).'),
+    };
+  }
+  if (field.certainty === 'UNCERTAIN' || ambiguityFields.has(fieldName)) {
+    return {
+      status: 'AMBIGUOUS',
+      unavailableReason: field.ambiguityNote ?? 'Extracted value requires manual verification.',
+    };
+  }
+  return {
+    status: 'FOUND',
+    unavailableReason: null,
+  };
+}
+
 function validateDateField(
   fieldName: 'manufacturingDate' | 'expiryDate',
   field: AiExtractedField<AiDateValue>,
@@ -172,6 +223,23 @@ function validateDateField(
 ): AiExtractedField<AiDateValue> {
   if (!field.value) {
     return field;
+  }
+
+  // Deterministic anti-inference guard: reject any date whose note admits shelf-life extrapolation
+  if (field.ambiguityNote && DATE_INFERENCE_PATTERN.test(field.ambiguityNote)) {
+    issues.push({
+      field: fieldName,
+      code: 'DATE_INFERENCE_REJECTED',
+      message: `Rejected ${fieldName} because date inference or shelf-life extrapolation is strictly prohibited.`,
+      sourceImageIndex: field.sourceImageIndex,
+      supportingText: field.supportingText,
+    });
+    return {
+      ...field,
+      value: null,
+      certainty: 'UNREADABLE',
+      ambiguityNote: `${field.ambiguityNote} (Rejected: dates must never be inferred or extrapolated.)`,
+    };
   }
 
   const invalidCode =
@@ -663,6 +731,8 @@ function validateIngredients(
       name: ing.name.trim(),
       strengthText: ing.strengthText?.trim() || null,
       unit: ing.unit?.trim() || null,
+      perAmount: ing.perAmount ?? null,
+      perUnit: ing.perUnit?.trim() || null,
       sourceImageIndex,
     });
   }
@@ -806,21 +876,36 @@ export function validateAiExtractionDeterministically(
     }
   }
 
+  const conflictFields = new Set<AiExtractionFieldName>(raw.conflicts.map((c) => c.field));
+  const ambiguityFields = new Set<AiExtractionFieldName>(raw.ambiguities.map((a) => a.field));
+
+  const attachStatus = <T>(
+    fieldName: AiExtractionFieldName,
+    field: AiExtractedField<T>,
+  ): AiExtractedField<T> => {
+    const computed = computeFieldStatus(fieldName, field, conflictFields, ambiguityFields);
+    return {
+      ...field,
+      status: computed.status,
+      unavailableReason: computed.unavailableReason,
+    };
+  };
+
   const extracted: ValidatedAiExtractionData = {
-    medicineName,
-    compositionText,
+    medicineName: attachStatus('medicineName', medicineName),
+    compositionText: attachStatus('compositionText', compositionText),
     ingredients,
     ingredientCount: ingredients.length,
-    strength,
-    dosageForm,
-    packQuantity,
-    packUnit,
-    batchNumber,
-    manufacturingDate,
-    expiryDate,
-    mrp,
-    manufacturer,
-    marketer,
+    strength: attachStatus('strength', strength),
+    dosageForm: attachStatus('dosageForm', dosageForm),
+    packQuantity: attachStatus('packQuantity', packQuantity),
+    packUnit: attachStatus('packUnit', packUnit),
+    batchNumber: attachStatus('batchNumber', batchNumber),
+    manufacturingDate: attachStatus('manufacturingDate', manufacturingDate),
+    expiryDate: attachStatus('expiryDate', expiryDate),
+    mrp: attachStatus('mrp', mrp),
+    manufacturer: attachStatus('manufacturer', manufacturer),
+    marketer: attachStatus('marketer', marketer),
   };
 
   const fieldValues: Record<AiExtractionFieldName, unknown> = {

@@ -59,6 +59,14 @@ export const AI_FIELD_CERTAINTIES = [
   'NOT_VISIBLE',
 ] as const;
 
+export const AI_FIELD_STATUSES = [
+  'FOUND',
+  'NOT_FOUND',
+  'UNREADABLE',
+  'AMBIGUOUS',
+  'CONFLICT',
+] as const;
+
 export const AI_EXTRACTION_FIELD_NAMES = [
   'medicineName',
   'compositionText',
@@ -78,6 +86,7 @@ export type AiMedicineForm = (typeof MEDICINE_FORMS)[number];
 export type AiMedicinePackUnit = (typeof MEDICINE_PACK_UNITS)[number];
 export type AiCompositionSaltUnit = (typeof COMPOSITION_SALT_UNITS)[number];
 export type AiFieldCertainty = (typeof AI_FIELD_CERTAINTIES)[number];
+export type AiFieldStatus = (typeof AI_FIELD_STATUSES)[number];
 export type AiExtractionFieldName = (typeof AI_EXTRACTION_FIELD_NAMES)[number];
 
 /* -------------------------------------------------------------------------- */
@@ -204,6 +213,8 @@ export const aiIngredientItemSchema = z
     strengthText: z.string().trim().min(1).max(120).nullable(),
     amount: z.number().finite().positive().max(1_000_000).nullable(),
     unit: z.string().trim().min(1).max(60).nullable(),
+    perAmount: z.number().finite().positive().max(100_000).nullable().optional(),
+    perUnit: z.string().trim().min(1).max(60).nullable().optional(),
     isEquivalentExpression: z.boolean(),
     sourceImageIndex: z.number().int().min(0).max(MAX_ASSISTED_OCR_IMAGES - 1).nullable(),
   })
@@ -266,10 +277,12 @@ export type AiConflict = z.infer<typeof aiConflictSchema>;
 
 export interface AiExtractedField<T> {
   value: T | null;
+  status?: AiFieldStatus;
   supportingText: string | null;
   sourceImageIndex: number | null;
   certainty: AiFieldCertainty;
   ambiguityNote: string | null;
+  unavailableReason?: string | null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -464,6 +477,8 @@ export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
           strengthText: { type: ['string', 'null'] },
           amount: { type: ['number', 'null'] },
           unit: { type: ['string', 'null'] },
+          perAmount: { type: ['number', 'null'] },
+          perUnit: { type: ['string', 'null'] },
           isEquivalentExpression: { type: 'boolean' },
           sourceImageIndex: {
             type: ['integer', 'null'],
@@ -477,6 +492,8 @@ export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
           'strengthText',
           'amount',
           'unit',
+          'perAmount',
+          'perUnit',
           'isEquivalentExpression',
           'sourceImageIndex',
         ],

@@ -15,6 +15,9 @@ import { mrsRouter } from '../modules/mrs/mr.routes.js';
 import { manufacturersRouter } from '../modules/manufacturers/manufacturer.routes.js';
 import { uploadsRouter } from '../modules/uploads/upload.routes.js';
 import { ocrRouter } from '../modules/ocr/ocr.routes.js';
+import { distributorsRouter } from '../modules/distributors/distributor.routes.js';
+import { purchaseInvoicesRouter } from '../modules/purchase-invoices/purchase-invoice.routes.js';
+import { medicineResearchRouter } from '../modules/medicine-research/medicine-research.routes.js';
 import { attendanceRouter } from '../modules/attendance/attendance.routes.js';
 import { shortagesRouter } from '../modules/shortages/shortage.routes.js';
 import { dealsRouter } from '../modules/deals/deal.routes.js';
@@ -41,6 +44,9 @@ router.use('/mrs', mrsRouter);
 router.use('/manufacturers', manufacturersRouter);
 router.use('/uploads', uploadsRouter);
 router.use('/ocr', ocrRouter);
+router.use('/distributors', distributorsRouter);
+router.use('/purchase-invoices', purchaseInvoicesRouter);
+router.use('/medicine-research', medicineResearchRouter);
 
 const HEALTH_CHECK_TIMEOUT_MS = 3000;
 

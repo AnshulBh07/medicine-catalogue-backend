@@ -3,6 +3,7 @@ import {
   type ContentListUnion,
   type GenerateContentConfig,
   type GenerateContentResponse,
+  type GroundingMetadata,
 } from '@google/genai';
 import {
   DEFAULT_GEMINI_MAX_CONCURRENT,
@@ -25,7 +26,7 @@ export interface GeminiSdkClient {
       model: string;
       contents: ContentListUnion;
       config?: GenerateContentConfig;
-    }) => Promise<Pick<GenerateContentResponse, 'text' | 'usageMetadata'>>;
+    }) => Promise<Pick<GenerateContentResponse, 'text' | 'usageMetadata' | 'candidates'>>;
   };
 }
 
@@ -55,9 +56,11 @@ export interface GeminiGenerateContentInput {
   systemInstruction?: GenerateContentConfig['systemInstruction'];
   responseMimeType?: string;
   responseJsonSchema?: unknown;
+  tools?: GenerateContentConfig['tools'];
   temperature?: number;
   maxOutputTokens?: number;
   timeoutMs?: number;
+  maxAttempts?: number;
   signal?: AbortSignal;
 }
 
@@ -73,6 +76,7 @@ export interface GeminiGenerateContentResult {
   durationMs: number;
   attempts: number;
   usageMetadata?: GeminiUsageSummary;
+  groundingMetadata?: GroundingMetadata;
 }
 
 export interface GeminiProviderStatus {
@@ -261,6 +265,11 @@ export class GeminiProviderService {
         ? Math.min(input.timeoutMs, config.timeoutMs)
         : config.timeoutMs;
 
+    const effectiveMaxAttempts =
+      input.maxAttempts !== undefined && Number.isInteger(input.maxAttempts) && input.maxAttempts >= 1
+        ? Math.min(input.maxAttempts, MAX_GEMINI_ATTEMPTS)
+        : MAX_GEMINI_ATTEMPTS;
+
     this.activeRequests += 1;
     const startedAt = Date.now();
     const deadlineAt = startedAt + effectiveTimeoutMs;
@@ -268,7 +277,7 @@ export class GeminiProviderService {
     try {
       const client = this.getOrCreateClient(config.apiKey);
 
-      for (let attempt = 1; attempt <= MAX_GEMINI_ATTEMPTS; attempt += 1) {
+      for (let attempt = 1; attempt <= effectiveMaxAttempts; attempt += 1) {
         if (input.signal?.aborted) {
           throw new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
             statusCode: 504,
@@ -302,6 +311,8 @@ export class GeminiProviderService {
               }
             : undefined;
 
+          const groundingMetadata = response.candidates?.[0]?.groundingMetadata;
+
           this.log.info(
             {
               event: 'gemini.request.succeeded',
@@ -311,6 +322,7 @@ export class GeminiProviderService {
               promptTokenCount: usageMetadata?.promptTokenCount,
               candidatesTokenCount: usageMetadata?.candidatesTokenCount,
               totalTokenCount: usageMetadata?.totalTokenCount,
+              groundingChunkCount: groundingMetadata?.groundingChunks?.length ?? 0,
             },
             'Gemini AI provider request completed',
           );
@@ -321,12 +333,13 @@ export class GeminiProviderService {
             durationMs,
             attempts: attempt,
             usageMetadata,
+            ...(groundingMetadata ? { groundingMetadata } : {}),
           };
         } catch (error: unknown) {
           const classified = classifyAndSanitizeGeminiError(error);
           const willRetry =
             classified.retryable &&
-            attempt < MAX_GEMINI_ATTEMPTS &&
+            attempt < effectiveMaxAttempts &&
             !this.shuttingDown &&
             !input.signal?.aborted &&
             Date.now() + config.retryDelayMs < deadlineAt;
@@ -375,7 +388,7 @@ export class GeminiProviderService {
     model: string,
     input: GeminiGenerateContentInput,
     timeoutMs: number,
-  ): Promise<Pick<GenerateContentResponse, 'text' | 'usageMetadata'>> {
+  ): Promise<Pick<GenerateContentResponse, 'text' | 'usageMetadata' | 'candidates'>> {
     const controller = new AbortController();
     this.activeControllers.add(controller);
 
@@ -430,6 +443,9 @@ export class GeminiProviderService {
     }
     if (input.responseJsonSchema !== undefined) {
       requestConfig.responseJsonSchema = input.responseJsonSchema;
+    }
+    if (input.tools !== undefined) {
+      requestConfig.tools = input.tools;
     }
     if (input.temperature !== undefined) {
       requestConfig.temperature = input.temperature;

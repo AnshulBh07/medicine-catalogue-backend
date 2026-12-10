@@ -27,6 +27,11 @@ import {
   type DeterministicValidationIssue,
   type ValidatedAiExtractionData,
 } from './ocr-ai-validation.js';
+import {
+  resolveExtractedComposition,
+  type CompositionResolverStore,
+  type ResolvedCompositionProposal,
+} from './ocr-composition-resolver.service.js';
 import { preprocessAssistedOcrImages } from './ocr-image-preprocess.service.js';
 
 export const ASSISTED_OCR_TEMPERATURE = 0;
@@ -53,6 +58,7 @@ export interface AssistedOcrExtractionResponse {
   durationMs: number;
   attempts: number;
   extracted: ValidatedAiExtractionData;
+  resolvedComposition: ResolvedCompositionProposal;
   validationErrors: DeterministicValidationIssue[];
   ambiguities: AiAmbiguity[];
   conflicts: AiConflict[];
@@ -65,6 +71,7 @@ export interface AssistedOcrExtractionResponse {
 export interface OcrAiExtractionDependencies {
   provider?: AssistedExtractionProvider;
   logger?: GeminiProviderLogger;
+  compositionStore?: CompositionResolverStore;
   signal?: AbortSignal;
 }
 
@@ -77,10 +84,12 @@ function mapProviderErrorToAppError(error: GeminiProviderError): AppError {
 export class OcrAiExtractionService {
   private readonly provider: AssistedExtractionProvider;
   private readonly log: GeminiProviderLogger;
+  private readonly compositionStore?: CompositionResolverStore;
 
   constructor(dependencies?: OcrAiExtractionDependencies) {
     this.provider = dependencies?.provider ?? geminiProviderService;
     this.log = dependencies?.logger ?? defaultLogger;
+    this.compositionStore = dependencies?.compositionStore;
   }
 
   public async extractMedicineAssisted(
@@ -286,6 +295,12 @@ export class OcrAiExtractionService {
       preprocessedImages.length,
     );
 
+    // 7. Read-only canonical Salt & Composition resolution against backend catalogue
+    const resolvedComposition = await resolveExtractedComposition(
+      validated.extracted.ingredients,
+      this.compositionStore ? { store: this.compositionStore } : undefined,
+    );
+
     const totalDurationMs = Math.max(0, Date.now() - startedAt);
 
     this.log.info(
@@ -317,6 +332,7 @@ export class OcrAiExtractionService {
       durationMs: totalDurationMs,
       attempts: providerResult.attempts,
       extracted: validated.extracted,
+      resolvedComposition,
       validationErrors: validated.validationErrors,
       ambiguities: validated.ambiguities,
       conflicts: validated.conflicts,
@@ -334,7 +350,7 @@ export async function extractMedicineAssisted(
   input: ExtractAssistedRequestInput,
   dependencies?: OcrAiExtractionDependencies,
 ): Promise<AssistedOcrExtractionResponse> {
-  if (dependencies && (dependencies.provider || dependencies.logger)) {
+  if (dependencies && (dependencies.provider || dependencies.logger || dependencies.compositionStore)) {
     const scopedService = new OcrAiExtractionService(dependencies);
     return scopedService.extractMedicineAssisted(input, { signal: dependencies.signal });
   }

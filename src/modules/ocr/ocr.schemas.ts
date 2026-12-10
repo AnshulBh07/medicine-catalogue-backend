@@ -110,4 +110,28 @@ export const matchCatalogueSchema = z
     },
   );
 
+export const resolveCompositionRequestSchema = z
+  .object({
+    ingredients: z
+      .array(
+        z
+          .object({
+            rawText: z.string().trim().min(1).max(300),
+            name: z.string().trim().min(1).max(200),
+            strengthText: z.string().trim().min(1).max(120).nullable().optional().default(null),
+            amount: z.number().finite().positive().max(1_000_000).nullable().optional().default(null),
+            unit: z.string().trim().min(1).max(60).nullable().optional().default(null),
+            perAmount: z.number().finite().positive().max(100_000).nullable().optional(),
+            perUnit: z.string().trim().min(1).max(60).nullable().optional(),
+            isEquivalentExpression: z.boolean().optional().default(false),
+            sourceImageIndex: z.number().int().min(0).max(3).nullable().optional().default(null),
+          })
+          .strict(),
+      )
+      .min(1, 'At least one ingredient is required')
+      .max(20),
+  })
+  .strict();
+
+export type ResolveCompositionRequestInput = z.infer<typeof resolveCompositionRequestSchema>;
 export type MatchCatalogueInput = z.infer<typeof matchCatalogueSchema>;

@@ -5,11 +5,16 @@ import { validateBody } from '../../middleware/validate.middleware.js';
 import {
   extractAssistedController,
   matchCatalogueController,
+  resolveCompositionController,
   scanMedicinePhotosController,
 } from './ocr.controller.js';
 import { extractAssistedRequestSchema } from './ocr-ai-extraction.schemas.js';
 import { MAX_ASSISTED_OCR_REQUEST_BODY_BYTES } from './ocr-image-preprocess.service.js';
-import { matchCatalogueSchema, scanMedicinePhotosSchema } from './ocr.schemas.js';
+import {
+  matchCatalogueSchema,
+  resolveCompositionRequestSchema,
+  scanMedicinePhotosSchema,
+} from './ocr.schemas.js';
 
 const MAX_MATCH_CATALOGUE_PAYLOAD_BYTES = 32 * 1024; // 32 KB — structured text only, never images
 const MAX_CONCURRENT_MATCH_REQUESTS = 16;
@@ -138,6 +143,14 @@ ocrRouter.post(
   enforceMatchConcurrencyLimit,
   validateBody(matchCatalogueSchema),
   matchCatalogueController,
+);
+
+ocrRouter.post(
+  '/resolve-composition',
+  authenticate,
+  enforceMatchPayloadLimit,
+  validateBody(resolveCompositionRequestSchema),
+  resolveCompositionController,
 );
 
 ocrRouter.post(

@@ -1,0 +1,685 @@
+import type { ContentListUnion, Part } from '@google/genai';
+import { Prisma } from '@prisma/client/index';
+import { parseSchemeQuantities } from '../../common/commercial.utils.js';
+import { AppError } from '../../common/errors/app-error.js';
+import { logger as defaultLogger } from '../../lib/logger.js';
+import { prisma } from '../../lib/prisma.js';
+import { GeminiProviderError } from '../../services/ai/gemini.errors.js';
+import {
+  geminiProviderService,
+  type GeminiGenerateContentInput,
+  type GeminiGenerateContentResult,
+  type GeminiProviderLogger,
+} from '../../services/ai/gemini.service.js';
+import { preprocessAssistedOcrImages } from '../ocr/ocr-image-preprocess.service.js';
+import {
+  buildInvoiceFingerprint,
+  matchInvoiceAgainstCatalogue,
+  type InvoiceCatalogueMatchResult,
+  type InvoiceMatcherStore,
+} from './purchase-invoice-matcher.service.js';
+import {
+  buildPurchaseInvoiceUserPrompt,
+  PURCHASE_INVOICE_PROMPT_VERSION,
+  PURCHASE_INVOICE_SYSTEM_INSTRUCTION,
+} from './purchase-invoice-prompt.js';
+import {
+  validateInvoiceDeterministically,
+  type ValidatedInvoiceExtraction,
+} from './purchase-invoice-validation.js';
+import {
+  compactGeminiInvoiceResponseSchema,
+  expandCompactInvoiceToRaw,
+  GEMINI_INVOICE_EXTRACTION_JSON_SCHEMA,
+  geminiRawInvoiceResponseSchema,
+  type ConfirmPurchaseInvoiceInput,
+  type ExtractPurchaseInvoiceRequestInput,
+  type GeminiRawInvoiceResponse,
+} from './purchase-invoice.schemas.js';
+
+export const PURCHASE_INVOICE_TEMPERATURE = 0;
+export const PURCHASE_INVOICE_MAX_OUTPUT_TOKENS = 4096;
+export const PURCHASE_INVOICE_PRIVACY_NOTICE =
+  'Invoice images were processed in memory only and were not stored or uploaded to R2. No database changes occur until you explicitly confirm the reviewed purchase.';
+
+export interface PurchaseInvoiceAiProvider {
+  isEnabled: () => boolean;
+  isConfigured: () => boolean;
+  getModel: () => string;
+  generateContent: (
+    input: GeminiGenerateContentInput,
+  ) => Promise<GeminiGenerateContentResult>;
+}
+
+export interface PurchaseInvoiceExtractionResponse {
+  extractionMethod: 'AI_ASSISTED';
+  provider: 'gemini';
+  model: string;
+  promptVersion: string;
+  pagesProcessed: number;
+  durationMs: number;
+  attempts: number;
+  extraction: ValidatedInvoiceExtraction;
+  catalogueMatch: InvoiceCatalogueMatchResult;
+  privacyNotice: string;
+}
+
+export interface ConfirmedInvoiceLineOutcome {
+  medicineId: string;
+  medicineName: string;
+  batchId: string | null;
+  batchNumber: string;
+  action: 'CREATED' | 'UPDATED' | 'SKIPPED';
+}
+
+export interface ConfirmPurchaseInvoiceResponse {
+  confirmed: true;
+  invoiceNumber: string;
+  invoiceDate: string;
+  distributorId: string | null;
+  distributorName: string;
+  invoiceFingerprint: string | null;
+  summary: {
+    createdCount: number;
+    updatedCount: number;
+    skippedCount: number;
+  };
+  results: ConfirmedInvoiceLineOutcome[];
+}
+
+export interface PurchaseInvoiceServiceDependencies {
+  provider?: PurchaseInvoiceAiProvider;
+  logger?: GeminiProviderLogger;
+  matcherStore?: InvoiceMatcherStore;
+  signal?: AbortSignal;
+}
+
+// Bounded in-process idempotency cache for concurrent/repeat confirmation taps (TTL 10 minutes)
+const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
+const recentConfirmations = new Map<
+  string,
+  { expiresAt: number; response: ConfirmPurchaseInvoiceResponse }
+>();
+
+function pruneIdempotencyCache(): void {
+  const now = Date.now();
+  for (const [key, entry] of recentConfirmations.entries()) {
+    if (entry.expiresAt <= now) {
+      recentConfirmations.delete(key);
+    }
+  }
+}
+
+export function clearPurchaseInvoiceIdempotencyCache(): void {
+  recentConfirmations.clear();
+}
+
+function mapProviderErrorToAppError(error: GeminiProviderError): AppError {
+  return new AppError(error.statusCode, error.code, error.message);
+}
+
+function buildSchemeJson(
+  schemeText: string | null | undefined,
+  quantity?: number | null,
+  freeQuantity?: number | null,
+): Prisma.InputJsonValue | Prisma.NullableJsonNullValueInput {
+  const trimmed = schemeText?.trim();
+  if (trimmed) {
+    const parsed = parseSchemeQuantities(trimmed);
+    if (parsed) {
+      return {
+        description: trimmed,
+        buy: parsed.buy,
+        free: parsed.free,
+      };
+    }
+    return { description: trimmed };
+  }
+  if (
+    typeof quantity === 'number' &&
+    quantity > 0 &&
+    typeof freeQuantity === 'number' &&
+    freeQuantity > 0
+  ) {
+    return {
+      description: `${quantity}+${freeQuantity}`,
+      buy: quantity,
+      free: freeQuantity,
+    };
+  }
+  return Prisma.DbNull;
+}
+
+function buildInvoiceAuditNote(params: {
+  fingerprint: string | null;
+  invoiceNumber: string;
+  invoiceDate: string;
+  distributorName: string;
+  distributorGstin?: string | null;
+  quantity?: number | null;
+  freeQuantity?: number | null;
+  hsnCode?: string | null;
+  netLineAmount?: number | null;
+  userNotes?: string | null;
+  existingNotes?: string | null;
+}): string {
+  const parts: string[] = [
+    `Invoice: ${params.invoiceNumber}`,
+    `Date: ${params.invoiceDate}`,
+    `Distributor: ${params.distributorName}`,
+  ];
+  if (params.distributorGstin) parts.push(`GSTIN: ${params.distributorGstin}`);
+  if (params.quantity != null) {
+    const qtyStr =
+      params.freeQuantity && params.freeQuantity > 0
+        ? `${params.quantity}+${params.freeQuantity}`
+        : String(params.quantity);
+    parts.push(`Qty: ${qtyStr}`);
+  }
+  if (params.hsnCode) parts.push(`HSN: ${params.hsnCode}`);
+  if (params.netLineAmount != null) parts.push(`Net: ₹${params.netLineAmount.toFixed(2)}`);
+
+  const marker = params.fingerprint ? `[InvoiceKey:${params.fingerprint}] ` : '';
+  const invoiceLine = `${marker}[${parts.join(' | ')}]`;
+
+  const sections: string[] = [];
+  if (params.existingNotes?.trim()) {
+    sections.push(params.existingNotes.trim());
+  }
+  sections.push(invoiceLine);
+  if (params.userNotes?.trim()) {
+    sections.push(params.userNotes.trim());
+  }
+  return sections.join('\n');
+}
+
+export class PurchaseInvoiceService {
+  private readonly provider: PurchaseInvoiceAiProvider;
+  private readonly log: GeminiProviderLogger;
+  private readonly matcherStore?: InvoiceMatcherStore;
+
+  constructor(dependencies?: PurchaseInvoiceServiceDependencies) {
+    this.provider = dependencies?.provider ?? geminiProviderService;
+    this.log = dependencies?.logger ?? defaultLogger;
+    this.matcherStore = dependencies?.matcherStore;
+  }
+
+  public async extractPurchaseInvoice(
+    input: ExtractPurchaseInvoiceRequestInput,
+    options?: { signal?: AbortSignal },
+  ): Promise<PurchaseInvoiceExtractionResponse> {
+    if (input.consentGranted !== true) {
+      throw new AppError(
+        400,
+        'AI_CONSENT_REQUIRED',
+        'Explicit user consent is required before sending purchase invoice images to Gemini AI.',
+      );
+    }
+
+    if (!this.provider.isEnabled()) {
+      throw new AppError(
+        503,
+        'AI_DISABLED',
+        'Gemini AI extraction is currently disabled in server configuration.',
+      );
+    }
+
+    if (!this.provider.isConfigured()) {
+      throw new AppError(
+        503,
+        'AI_NOT_CONFIGURED',
+        'Gemini AI provider is not configured.',
+      );
+    }
+
+    const startedAt = Date.now();
+
+    // 1. Preprocess strictly in memory (zero disk, zero R2, zero DB writes)
+    const preprocessedImages = await preprocessAssistedOcrImages(input.images);
+
+    // 2. Build multimodal prompt and parts
+    const userPrompt = buildPurchaseInvoiceUserPrompt({
+      images: preprocessedImages.map((img) => ({
+        index: img.index,
+        label: img.label,
+      })),
+    });
+
+    const parts: Part[] = [{ text: userPrompt }];
+    for (const img of preprocessedImages) {
+      parts.push({
+        inlineData: {
+          mimeType: img.mimeType,
+          data: img.base64Data,
+        },
+      });
+    }
+
+    const contents: ContentListUnion = [{ role: 'user', parts }];
+
+    this.log.info(
+      {
+        event: 'purchase_invoice.ai_extraction.started',
+        model: this.provider.getModel(),
+        promptVersion: PURCHASE_INVOICE_PROMPT_VERSION,
+        pagesProcessed: preprocessedImages.length,
+        totalProcessedImageBytes: preprocessedImages.reduce(
+          (sum, img) => sum + img.processedBytes,
+          0,
+        ),
+      },
+      'Starting Gemini purchase invoice extraction',
+    );
+
+    // 3. Call Gemini with strict structured output and maxAttempts=1 (no automatic quota-consuming retries)
+    let providerResult: GeminiGenerateContentResult;
+    try {
+      providerResult = await this.provider.generateContent({
+        contents,
+        systemInstruction: PURCHASE_INVOICE_SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        responseJsonSchema: GEMINI_INVOICE_EXTRACTION_JSON_SCHEMA,
+        temperature: PURCHASE_INVOICE_TEMPERATURE,
+        maxOutputTokens: PURCHASE_INVOICE_MAX_OUTPUT_TOKENS,
+        maxAttempts: 1,
+        signal: options?.signal,
+      });
+    } catch (error: unknown) {
+      if (error instanceof GeminiProviderError) {
+        this.log.warn(
+          {
+            event: 'purchase_invoice.ai_extraction.provider_failed',
+            code: error.code,
+            statusCode: error.statusCode,
+            providerStatus: error.providerStatus,
+            durationMs: Date.now() - startedAt,
+          },
+          'Purchase invoice extraction failed at Gemini provider',
+        );
+        throw mapProviderErrorToAppError(error);
+      }
+      if (error instanceof AppError) {
+        throw error;
+      }
+      throw new AppError(
+        502,
+        'AI_PROVIDER_ERROR',
+        'Purchase invoice AI extraction failed. Please enter purchase details manually.',
+      );
+    }
+
+    // 4. Strict JSON parse
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(providerResult.text);
+    } catch {
+      throw new AppError(
+        502,
+        'AI_INVALID_RESPONSE',
+        'AI invoice extraction returned malformed JSON.',
+      );
+    }
+
+    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+      throw new AppError(
+        502,
+        'AI_INVALID_RESPONSE',
+        'AI invoice extraction returned an invalid JSON structure.',
+      );
+    }
+
+    // 5. Strict Zod schema validation (accepts compact Gemini wire format OR expanded format)
+    let rawInvoiceData: GeminiRawInvoiceResponse;
+    const compactResult = compactGeminiInvoiceResponseSchema.safeParse(parsedJson);
+    if (compactResult.success) {
+      rawInvoiceData = expandCompactInvoiceToRaw(compactResult.data);
+    } else {
+      const expandedResult = geminiRawInvoiceResponseSchema.safeParse(parsedJson);
+      if (!expandedResult.success) {
+        this.log.warn(
+          {
+            event: 'purchase_invoice.ai_extraction.schema_validation_failed',
+            issueCount: compactResult.error.issues.length,
+            invalidPaths: Array.from(
+              new Set(compactResult.error.issues.map((i) => String(i.path[0] ?? 'root'))),
+            ),
+          },
+          'Purchase invoice extraction failed strict Zod validation',
+        );
+        throw new AppError(
+          502,
+          'AI_SCHEMA_VALIDATION_FAILED',
+          'AI invoice extraction response failed strict schema validation.',
+        );
+      }
+      rawInvoiceData = expandedResult.data;
+    }
+
+    // 6. Deterministic invoice & commercial validation
+    const validated = validateInvoiceDeterministically(
+      rawInvoiceData,
+      preprocessedImages.length,
+    );
+
+    // 7. Read-only matching against Distributor, Medicine, Batch, and duplicate invoice check
+    const catalogueMatch = await matchInvoiceAgainstCatalogue(
+      validated,
+      this.matcherStore ? { store: this.matcherStore } : undefined,
+    );
+
+    const totalDurationMs = Math.max(0, Date.now() - startedAt);
+
+    this.log.info(
+      {
+        event: 'purchase_invoice.ai_extraction.succeeded',
+        model: providerResult.model,
+        pagesProcessed: preprocessedImages.length,
+        lineItemCount: validated.lineItems.length,
+        validationIssueCount: validated.validationIssues.length,
+        durationMs: totalDurationMs,
+        totalTokenCount: providerResult.usageMetadata?.totalTokenCount,
+      },
+      'Gemini purchase invoice extraction completed',
+    );
+
+    return {
+      extractionMethod: 'AI_ASSISTED',
+      provider: 'gemini',
+      model: providerResult.model,
+      promptVersion: PURCHASE_INVOICE_PROMPT_VERSION,
+      pagesProcessed: preprocessedImages.length,
+      durationMs: totalDurationMs,
+      attempts: providerResult.attempts,
+      extraction: validated,
+      catalogueMatch,
+      privacyNotice: PURCHASE_INVOICE_PRIVACY_NOTICE,
+    };
+  }
+}
+
+export const purchaseInvoiceService = new PurchaseInvoiceService();
+
+export async function extractPurchaseInvoice(
+  input: ExtractPurchaseInvoiceRequestInput,
+  dependencies?: PurchaseInvoiceServiceDependencies,
+): Promise<PurchaseInvoiceExtractionResponse> {
+  if (
+    dependencies &&
+    (dependencies.provider || dependencies.logger || dependencies.matcherStore)
+  ) {
+    const scoped = new PurchaseInvoiceService(dependencies);
+    return scoped.extractPurchaseInvoice(input, { signal: dependencies.signal });
+  }
+  return purchaseInvoiceService.extractPurchaseInvoice(input, {
+    signal: dependencies?.signal,
+  });
+}
+
+/**
+ * Persists a pharmacist-confirmed purchase invoice atomically through the existing
+ * Batch + CommercialDetails schema. Never runs during extraction or review.
+ */
+export async function confirmPurchaseInvoice(
+  input: ConfirmPurchaseInvoiceInput,
+  userId: string,
+  db = prisma,
+): Promise<ConfirmPurchaseInvoiceResponse> {
+  pruneIdempotencyCache();
+  if (input.idempotencyKey) {
+    const cached = recentConfirmations.get(input.idempotencyKey);
+    if (cached) {
+      return cached.response;
+    }
+  }
+
+  const fingerprint = buildInvoiceFingerprint(
+    input.distributorGstin ?? input.distributorName,
+    input.invoiceNumber,
+    input.invoiceDate,
+  );
+
+  const response = await (db as unknown as typeof prisma).$transaction(async (tx) => {
+    // 1. Validate optional Distributor reference (never auto-creates distributor!)
+    let resolvedDistributorId: string | null = null;
+    let resolvedDistributorName = input.distributorName.trim();
+    let resolvedDistributorGstin = input.distributorGstin?.trim().toUpperCase() || null;
+
+    if (input.distributorId) {
+      const distributor = await tx.distributor.findUnique({
+        where: { id: input.distributorId },
+        select: { id: true, name: true, gstin: true, active: true },
+      });
+      if (!distributor) {
+        throw new AppError(404, 'DISTRIBUTOR_NOT_FOUND', 'Selected distributor was not found.');
+      }
+      if (!distributor.active) {
+        throw new AppError(
+          409,
+          'INACTIVE_DISTRIBUTOR',
+          'Selected distributor is inactive and cannot be used.',
+        );
+      }
+      resolvedDistributorId = distributor.id;
+      resolvedDistributorName = distributor.name;
+      resolvedDistributorGstin = resolvedDistributorGstin ?? distributor.gstin;
+    }
+
+    // 2. Duplicate invoice check before any write
+    if (fingerprint && !input.allowDuplicateInvoice) {
+      const existingCount = await tx.commercialDetails.count({
+        where: {
+          privateNotes: { contains: `[InvoiceKey:${fingerprint}]` },
+        },
+      });
+      if (existingCount > 0) {
+        throw new AppError(
+          409,
+          'DUPLICATE_INVOICE',
+          `Purchase invoice "${input.invoiceNumber}" (${input.invoiceDate}) from "${resolvedDistributorName}" has already been recorded. Review existing batches before resubmitting.`,
+        );
+      }
+    }
+
+    // 3. Persist each confirmed line item through existing Batch + CommercialDetails
+    const results: ConfirmedInvoiceLineOutcome[] = [];
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+
+    for (const line of input.lineItems) {
+      const medicine = await tx.medicine.findUnique({
+        where: { id: line.medicineId },
+        select: { id: true, name: true, active: true },
+      });
+      if (!medicine) {
+        throw new AppError(
+          404,
+          'MEDICINE_NOT_FOUND',
+          `Medicine ID "${line.medicineId}" was not found.`,
+        );
+      }
+      if (!medicine.active) {
+        throw new AppError(
+          409,
+          'INACTIVE_MEDICINE',
+          `Medicine "${medicine.name}" is inactive and cannot receive purchase batches.`,
+        );
+      }
+
+      const batchNumber = line.batchNumber.trim();
+      const expiryDate = new Date(`${line.expiryDate}T00:00:00.000Z`);
+      const manufacturingDate = line.manufacturingDate
+        ? new Date(`${line.manufacturingDate}T00:00:00.000Z`)
+        : null;
+
+      if (manufacturingDate && expiryDate <= manufacturingDate) {
+        throw new AppError(
+          400,
+          'INVALID_DATES',
+          `Expiry date must be after manufacturing date for batch "${batchNumber}".`,
+        );
+      }
+
+      const existingBatch = await tx.batch.findUnique({
+        where: {
+          medicineId_batchNumber: {
+            medicineId: medicine.id,
+            batchNumber,
+          },
+        },
+        include: { commercialDetails: true },
+      });
+
+      const schemeJson = buildSchemeJson(line.scheme, line.quantity, line.freeQuantity);
+
+      if (existingBatch) {
+        if (line.existingBatchAction === 'SKIP') {
+          skippedCount += 1;
+          results.push({
+            medicineId: medicine.id,
+            medicineName: medicine.name,
+            batchId: existingBatch.id,
+            batchNumber,
+            action: 'SKIPPED',
+          });
+          continue;
+        }
+
+        if (line.existingBatchAction !== 'UPDATE_EXISTING') {
+          throw new AppError(
+            409,
+            'DUPLICATE_BATCH_NUMBER',
+            `Batch "${batchNumber}" already exists for "${medicine.name}". Explicitly choose Update Existing Batch or Skip during review to avoid silent overwrites.`,
+          );
+        }
+
+        await tx.batch.update({
+          where: { id: existingBatch.id },
+          data: {
+            expiryDate,
+            ...(manufacturingDate !== null ? { manufacturingDate } : {}),
+          },
+        });
+
+        const mergedNotes = buildInvoiceAuditNote({
+          fingerprint,
+          invoiceNumber: input.invoiceNumber,
+          invoiceDate: input.invoiceDate,
+          distributorName: resolvedDistributorName,
+          distributorGstin: resolvedDistributorGstin,
+          quantity: line.quantity,
+          freeQuantity: line.freeQuantity,
+          hsnCode: line.hsnCode,
+          netLineAmount: line.netLineAmount,
+          userNotes: line.privateNotes,
+          existingNotes: existingBatch.commercialDetails?.privateNotes,
+        });
+
+        if (existingBatch.commercialDetails) {
+          await tx.commercialDetails.update({
+            where: { batchId: existingBatch.id },
+            data: {
+              purchaseRate: line.purchaseRate,
+              mrp: line.mrp,
+              discountPercent: line.discountPercent,
+              gstPercent: line.gstPercent,
+              scheme: schemeJson,
+              privateNotes: mergedNotes,
+              updatedBy: userId,
+            },
+          });
+        } else {
+          await tx.commercialDetails.create({
+            data: {
+              batchId: existingBatch.id,
+              purchaseRate: line.purchaseRate,
+              mrp: line.mrp,
+              discountPercent: line.discountPercent,
+              gstPercent: line.gstPercent,
+              scheme: schemeJson,
+              privateNotes: mergedNotes,
+              updatedBy: userId,
+            },
+          });
+        }
+
+        updatedCount += 1;
+        results.push({
+          medicineId: medicine.id,
+          medicineName: medicine.name,
+          batchId: existingBatch.id,
+          batchNumber,
+          action: 'UPDATED',
+        });
+      } else {
+        const createdBatch = await tx.batch.create({
+          data: {
+            medicineId: medicine.id,
+            batchNumber,
+            manufacturingDate,
+            expiryDate,
+          },
+        });
+
+        const notes = buildInvoiceAuditNote({
+          fingerprint,
+          invoiceNumber: input.invoiceNumber,
+          invoiceDate: input.invoiceDate,
+          distributorName: resolvedDistributorName,
+          distributorGstin: resolvedDistributorGstin,
+          quantity: line.quantity,
+          freeQuantity: line.freeQuantity,
+          hsnCode: line.hsnCode,
+          netLineAmount: line.netLineAmount,
+          userNotes: line.privateNotes,
+        });
+
+        await tx.commercialDetails.create({
+          data: {
+            batchId: createdBatch.id,
+            purchaseRate: line.purchaseRate,
+            mrp: line.mrp,
+            discountPercent: line.discountPercent,
+            gstPercent: line.gstPercent,
+            scheme: schemeJson,
+            privateNotes: notes,
+            updatedBy: userId,
+          },
+        });
+
+        createdCount += 1;
+        results.push({
+          medicineId: medicine.id,
+          medicineName: medicine.name,
+          batchId: createdBatch.id,
+          batchNumber,
+          action: 'CREATED',
+        });
+      }
+    }
+
+    return {
+      confirmed: true as const,
+      invoiceNumber: input.invoiceNumber,
+      invoiceDate: input.invoiceDate,
+      distributorId: resolvedDistributorId,
+      distributorName: resolvedDistributorName,
+      invoiceFingerprint: fingerprint,
+      summary: {
+        createdCount,
+        updatedCount,
+        skippedCount,
+      },
+      results,
+    };
+  });
+
+  if (input.idempotencyKey) {
+    recentConfirmations.set(input.idempotencyKey, {
+      expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+      response,
+    });
+  }
+
+  return response;
+}

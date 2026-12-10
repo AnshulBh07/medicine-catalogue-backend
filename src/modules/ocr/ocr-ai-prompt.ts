@@ -1,4 +1,4 @@
-export const MEDICINE_PACKAGING_PROMPT_VERSION = '1.1.0';
+export const MEDICINE_PACKAGING_PROMPT_VERSION = '1.2.0';
 
 /**
  * Version-controlled system instruction for Gemini 3.5 Flash Lite medicine
@@ -7,6 +7,9 @@ export const MEDICINE_PACKAGING_PROMPT_VERSION = '1.1.0';
  * v1.1.0 (Phase G.1): Hardened dot-matrix / inkjet overprint caution, strict
  * expiry-date anti-hallucination rules, independent MFG/MRP digit reading, and
  * full biological-unit strength completeness aligned with ingredients[].
+ * v1.2.0: Hardened structured ingredients[] ratio fields (perAmount/perUnit),
+ * explicit stacked dot-matrix block line-order safety, and exact canonical
+ * composition evidence preservation.
  */
 export const MEDICINE_PACKAGING_SYSTEM_INSTRUCTION = `You are a precision pharmaceutical packaging OCR transcription engine for a pharmacy inventory system.
 
@@ -27,6 +30,7 @@ HIGH-RISK DOT-MATRIX & INKJET OVERPRINT RULES (MANDATORY):
   2. manufacturingDate
   3. expiryDate
   4. mrp
+- When packaging prints a stacked header like "Batch No., Mfg. Date, Expiry Date & Max. Retail Price" above 4 stacked dot-matrix lines, read each vertical line independently in top-to-bottom order (Line 1 = Batch, Line 2 = Mfg Date, Line 3 = Expiry Date, Line 4 = MRP). NEVER merge two lines or copy digits from one line to another.
 - Inspect every printed character and digit individually and independently. Pay close attention to visually confusable dot-matrix digits (such as 3 vs 5 vs 8, 4 vs 6 vs 8, 0 vs 6 vs 8 vs 9, and 1 vs 7).
 - If ANY digit in a dot-matrix or inkjet overprint is faint, broken, smudged, glare-obscured, low-contrast, or ambiguous:
   - NEVER label that field certainty="CLEAR".
@@ -40,10 +44,12 @@ FIELD-BY-FIELD EXTRACTION RULES:
 
 2. compositionText & ingredients:
    - Preserve the original visible ingredient/composition text verbatim.
-   - Support single and multi-ingredient formulations; preserve the exact ingredient count.
-   - Preserve biological units and probiotics verbatim (e.g., "Lactic Acid Bacillus 60 million spores", "CFU").
-   - Preserve expressions such as "Eq. to" / "Equivalent to" verbatim (e.g., "Amoxycillin Trihydrate I.P. Eq. to Amoxycillin 500 mg", "Potassium Clavulanate Diluted I.P. Eq. to Clavulanic Acid 125 mg").
-   - Do NOT silently drop any active ingredient or invent canonical salt names that are not printed.
+   - Extract EVERY active ingredient separately in "ingredients[]"; preserve the exact ingredient count (ignore Excipients / Colour lines).
+   - Preserve biological units and probiotics verbatim (e.g., name="Lactic Acid Bacillus", amount=60, unit="million spores", strengthText="60 million spores", rawText="Lactic Acid Bacillus 60 million spores").
+   - Preserve expressions such as "Eq. to" / "Equivalent to" verbatim in "rawText" with isEquivalentExpression=true (e.g., rawText="Amoxycillin Trihydrate I.P. Eq. to Amoxycillin 500 mg", name="Amoxycillin", amount=500, unit="mg"; rawText="Potassium Clavulanate Diluted I.P. Eq. to Clavulanic Acid 125 mg", name="Clavulanic Acid", amount=125, unit="mg").
+   - For ratio concentrations (e.g., "125 mg / 5 ml"), populate perAmount=5 and perUnit="ml"; otherwise set perAmount=null and perUnit=null.
+   - NEVER invent missing strengths (set amount=null, unit=null, strengthText=null if not printed).
+   - Do NOT silently drop any active ingredient or invent canonical salt names or database IDs that are not printed.
 
 3. strength (COMPLETENESS MANDATORY):
    - Preserve the COMPLETE visible strength expression across ALL active ingredients in displayText.

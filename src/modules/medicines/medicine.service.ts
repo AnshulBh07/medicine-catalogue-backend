@@ -7,6 +7,10 @@ import { r2StorageService } from '../../services/storage/r2.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import { getLatestBatchForMedicine } from '../batches/batch.service.js';
 import { formatCompositionDisplayText } from '../compositions/composition.utils.js';
+import {
+  canonicalizeVerifiedSpelling,
+  normalizeSaltNameForResolution,
+} from '../ocr/ocr-composition-resolver.service.js';
 import type {
   CreateMedicineInput,
   ListMedicinesInput,
@@ -420,6 +424,28 @@ const resolveCompositionFromSalts = async (
         where: { name: { equals: rawName, mode: 'insensitive' } },
         select: { id: true, name: true, active: true },
       });
+
+      if (!saltRecord) {
+        // Check verified pharmacopoeial pure-spelling equivalents (e.g. Amoxycillin <-> Amoxicillin)
+        // to avoid creating duplicate Salt rows due to spelling variations.
+        const targetCanonical = canonicalizeVerifiedSpelling(
+          normalizeSaltNameForResolution(rawName),
+        );
+        if (targetCanonical && typeof tx.salt.findMany === 'function') {
+          const allActiveSalts = await tx.salt.findMany({
+            where: { active: true },
+            select: { id: true, name: true, active: true },
+          });
+          const spellingMatches = allActiveSalts.filter(
+            (s) =>
+              canonicalizeVerifiedSpelling(normalizeSaltNameForResolution(s.name)) ===
+              targetCanonical,
+          );
+          if (spellingMatches.length === 1) {
+            saltRecord = spellingMatches[0]!;
+          }
+        }
+      }
 
       if (!saltRecord) {
         // Use ON CONFLICT DO NOTHING (createMany skipDuplicates) to avoid aborting the PostgreSQL

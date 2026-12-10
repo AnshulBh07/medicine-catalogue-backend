@@ -1,7 +1,12 @@
 import type { Request, Response } from 'express';
 import type { ExtractAssistedRequestInput } from './ocr-ai-extraction.schemas.js';
 import { extractMedicineAssisted } from './ocr-ai-extraction.service.js';
-import type { MatchCatalogueInput, ScanMedicinePhotosInput } from './ocr.schemas.js';
+import { resolveExtractedComposition } from './ocr-composition-resolver.service.js';
+import type {
+  MatchCatalogueInput,
+  ResolveCompositionRequestInput,
+  ScanMedicinePhotosInput,
+} from './ocr.schemas.js';
 import { matchCatalogueFromExtraction } from './ocr-matcher.service.js';
 import { processMedicinePhotos } from './ocr.service.js';
 
@@ -18,6 +23,14 @@ export const matchCatalogueController = async (
   response: Response,
 ): Promise<void> => {
   const result = await matchCatalogueFromExtraction(request.body);
+  response.status(200).json(result);
+};
+
+export const resolveCompositionController = async (
+  request: Request<unknown, unknown, ResolveCompositionRequestInput>,
+  response: Response,
+): Promise<void> => {
+  const result = await resolveExtractedComposition(request.body.ingredients);
   response.status(200).json(result);
 };
 
