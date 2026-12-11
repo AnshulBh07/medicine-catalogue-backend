@@ -9,12 +9,16 @@ import {
   type GeminiProviderLogger,
 } from '../../services/ai/gemini.service.js';
 import {
+  compactGeminiPackagingResponseSchema,
+  expandCompactPackagingToRaw,
   GEMINI_EXTRACTION_JSON_SCHEMA,
   geminiRawExtractionResponseSchema,
   type AiAmbiguity,
   type AiConflict,
+  type AiDocumentClassification,
   type AiExtractionFieldName,
   type ExtractAssistedRequestInput,
+  type GeminiRawExtractionResponse,
 } from './ocr-ai-extraction.schemas.js';
 import {
   buildMedicinePackagingUserPrompt,
@@ -35,7 +39,7 @@ import {
 import { preprocessAssistedOcrImages } from './ocr-image-preprocess.service.js';
 
 export const ASSISTED_OCR_TEMPERATURE = 0;
-export const ASSISTED_OCR_MAX_OUTPUT_TOKENS = 2048;
+export const ASSISTED_OCR_MAX_OUTPUT_TOKENS = 4096;
 
 export const ASSISTED_OCR_PRIVACY_NOTICE =
   'Images were processed in memory only and were not stored. Note: Google Gemini Free Tier may use submitted data to improve Google products.';
@@ -57,6 +61,7 @@ export interface AssistedOcrExtractionResponse {
   photosProcessed: number;
   durationMs: number;
   attempts: number;
+  documentClassification: AiDocumentClassification;
   extracted: ValidatedAiExtractionData;
   resolvedComposition: ResolvedCompositionProposal;
   validationErrors: DeterministicValidationIssue[];
@@ -262,36 +267,43 @@ export class OcrAiExtractionService {
       );
     }
 
-    // 5. Strict Zod schema validation (never trust model adherence alone)
-    const zodResult = geminiRawExtractionResponseSchema.safeParse(parsedJson);
-    if (!zodResult.success) {
-      const invalidFieldPaths = Array.from(
-        new Set(
-          zodResult.error.issues.map((issue) =>
-            issue.path.length > 0 ? String(issue.path[0]) : 'root',
+    // 5. Strict Zod schema validation (supports compact Gemini wire format OR expanded format)
+    let rawExtraction: GeminiRawExtractionResponse;
+    const compactResult = compactGeminiPackagingResponseSchema.safeParse(parsedJson);
+    if (compactResult.success) {
+      rawExtraction = expandCompactPackagingToRaw(compactResult.data);
+    } else {
+      const zodResult = geminiRawExtractionResponseSchema.safeParse(parsedJson);
+      if (!zodResult.success) {
+        const invalidFieldPaths = Array.from(
+          new Set(
+            zodResult.error.issues.map((issue) =>
+              issue.path.length > 0 ? String(issue.path[0]) : 'root',
+            ),
           ),
-        ),
-      );
-      this.log.warn(
-        {
-          event: 'ocr.ai_extraction.schema_validation_failed',
-          model: providerResult.model,
-          issueCount: zodResult.error.issues.length,
-          invalidFieldPaths,
-          durationMs: Date.now() - startedAt,
-        },
-        'Gemini-assisted extraction failed strict Zod schema validation',
-      );
-      throw new AppError(
-        502,
-        'AI_SCHEMA_VALIDATION_FAILED',
-        'AI extraction response failed strict schema validation. Continue with local on-device OCR.',
-      );
+        );
+        this.log.warn(
+          {
+            event: 'ocr.ai_extraction.schema_validation_failed',
+            model: providerResult.model,
+            issueCount: zodResult.error.issues.length,
+            invalidFieldPaths,
+            durationMs: Date.now() - startedAt,
+          },
+          'Gemini-assisted extraction failed strict Zod schema validation',
+        );
+        throw new AppError(
+          502,
+          'AI_SCHEMA_VALIDATION_FAILED',
+          'AI extraction response failed strict schema validation. Continue with local on-device OCR.',
+        );
+      }
+      rawExtraction = zodResult.data;
     }
 
     // 6. Deterministic pharmaceutical validation (LLM cannot override deterministic checks)
     const validated = validateAiExtractionDeterministically(
-      zodResult.data,
+      rawExtraction,
       preprocessedImages.length,
     );
 
@@ -331,6 +343,7 @@ export class OcrAiExtractionService {
       photosProcessed: preprocessedImages.length,
       durationMs: totalDurationMs,
       attempts: providerResult.attempts,
+      documentClassification: validated.extracted.documentClassification,
       extracted: validated.extracted,
       resolvedComposition,
       validationErrors: validated.validationErrors,

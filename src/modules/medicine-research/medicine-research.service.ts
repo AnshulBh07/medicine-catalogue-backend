@@ -7,6 +7,20 @@ import {
   type GeminiGenerateContentResult,
   type GeminiProviderLogger,
 } from '../../services/ai/gemini.service.js';
+import type { CompositionResolverStore } from '../ocr/ocr-composition-resolver.service.js';
+import {
+  DEFAULT_COMPLETE_CACHE_TTL_MS,
+  DEFAULT_PARTIAL_CACHE_TTL_MS,
+  defaultMedicineResearchCacheStore,
+  type CachedMedicineResearchRecord,
+  type MedicineResearchCacheStore,
+  type ResearchCacheStatus,
+  type ResearchMatchScope,
+} from './medicine-research-cache.service.js';
+import {
+  buildCanonicalResearchIdentity,
+  type CanonicalResearchIdentity,
+} from './medicine-research-identity.js';
 import {
   buildMedicineResearchUserPrompt,
   MEDICINE_RESEARCH_PROMPT_VERSION,
@@ -33,7 +47,7 @@ import {
 export const MEDICINE_RESEARCH_TEMPERATURE = 0;
 export const MEDICINE_RESEARCH_MAX_OUTPUT_TOKENS = 4096;
 export const MEDICINE_RESEARCH_PRIVACY_NOTICE =
-  'Only medicine identity fields (brand name, composition, dosage form, manufacturer) were sent for authoritative regulatory monograph lookup (FDA OpenFDA / NIH DailyMed) and structured synthesis. No user, pharmacy, or commercial data was transmitted.';
+  'Only medicine formulation identity fields (canonical active composition, dosage form, route, concentration, and optional brand/manufacturer) were sent for authoritative regulatory monograph lookup (FDA OpenFDA / NIH DailyMed) and structured synthesis. No user, pharmacy, or commercial data was transmitted.';
 
 export interface MedicineResearchAiProvider {
   isEnabled: () => boolean;
@@ -47,8 +61,19 @@ export interface MedicineResearchAiProvider {
 export interface MedicineResearchRegulatoryRetriever {
   retrieveAuthoritativeMonographs: (
     input: MedicineResearchRequestInput,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; identity?: CanonicalResearchIdentity },
   ) => Promise<RegulatoryRetrievalResult>;
+}
+
+export interface MedicineResearchCacheMetadata {
+  hit: boolean;
+  key: string;
+  keyType: CanonicalResearchIdentity['keyType'];
+  canonicalIdentitySummary: string;
+  status: ResearchCacheStatus | 'NOT_CACHED';
+  scope: ResearchMatchScope;
+  cachedAt: string | null;
+  expiresAt: string | null;
 }
 
 export interface MedicineResearchResponse {
@@ -58,12 +83,19 @@ export interface MedicineResearchResponse {
   durationMs: number;
   attempts: number;
   research: ValidatedMedicineResearchResult;
+  cache: MedicineResearchCacheMetadata;
   privacyNotice: string;
 }
 
 export interface MedicineResearchDependencies {
   provider?: MedicineResearchAiProvider;
   retriever?: MedicineResearchRegulatoryRetriever;
+  cacheStore?: MedicineResearchCacheStore | null;
+  compositionStore?: CompositionResolverStore;
+  skipCatalogueLookup?: boolean;
+  completeCacheTtlMs?: number;
+  partialCacheTtlMs?: number;
+  now?: () => number;
   /**
    * Gemini Google Search grounding (`tools: [{ googleSearch: {} }]`) is a paid service
    * under Gemini API Terms of Service and returns 429 on free-tier keys. Defaults to `false`
@@ -121,15 +153,64 @@ function buildEmptyUnavailableRaw(notes: string[]): GeminiRawMedicineResearch {
   };
 }
 
+function evaluateCacheability(
+  validated: ValidatedMedicineResearchResult,
+): { cacheable: boolean; status: ResearchCacheStatus | 'NOT_CACHED' } {
+  if (!validated.groundedWithWebSearch || validated.authoritativeSourceCount === 0) {
+    return { cacheable: false, status: 'NOT_CACHED' };
+  }
+  if (validated.identityVerification.formulationMatchStatus === 'MISMATCH') {
+    return { cacheable: false, status: 'NOT_CACHED' };
+  }
+
+  const populatedCount = Object.values(validated.fields).filter(
+    (f) => f.value !== null && f.status !== 'UNAVAILABLE' && f.status !== 'NOT_FOUND',
+  ).length;
+
+  if (populatedCount < 2) {
+    return { cacheable: false, status: 'NOT_CACHED' };
+  }
+
+  const isPartial =
+    validated.partialCombinationCoverage ||
+    validated.missingFields.length > 3 ||
+    validated.identityVerification.formulationMatchStatus === 'UNCERTAIN';
+
+  return {
+    cacheable: true,
+    status: isPartial ? 'PARTIAL' : 'COMPLETE',
+  };
+}
+
 export class MedicineResearchService {
   private readonly provider: MedicineResearchAiProvider;
   private readonly retriever: MedicineResearchRegulatoryRetriever;
+  private readonly cacheStore: MedicineResearchCacheStore | null;
+  private readonly compositionStore?: CompositionResolverStore;
+  private readonly skipCatalogueLookup: boolean;
+  private readonly completeCacheTtlMs: number;
+  private readonly partialCacheTtlMs: number;
+  private readonly now: () => number;
   private readonly useGeminiGoogleSearch: boolean;
   private readonly log: GeminiProviderLogger;
+  private readonly inFlightRequests = new Map<string, Promise<MedicineResearchResponse>>();
 
   constructor(dependencies?: MedicineResearchDependencies) {
+    const isCustomTestWiring = Boolean(dependencies?.provider || dependencies?.retriever);
     this.provider = dependencies?.provider ?? geminiProviderService;
     this.retriever = dependencies?.retriever ?? regulatoryRetrievalService;
+    this.cacheStore =
+      dependencies?.cacheStore !== undefined
+        ? dependencies.cacheStore
+        : isCustomTestWiring
+          ? null
+          : defaultMedicineResearchCacheStore;
+    this.compositionStore = dependencies?.compositionStore;
+    this.skipCatalogueLookup =
+      dependencies?.skipCatalogueLookup ?? (isCustomTestWiring && !dependencies?.compositionStore);
+    this.completeCacheTtlMs = dependencies?.completeCacheTtlMs ?? DEFAULT_COMPLETE_CACHE_TTL_MS;
+    this.partialCacheTtlMs = dependencies?.partialCacheTtlMs ?? DEFAULT_PARTIAL_CACHE_TTL_MS;
+    this.now = dependencies?.now ?? (() => Date.now());
     this.useGeminiGoogleSearch = dependencies?.useGeminiGoogleSearch ?? false;
     this.log = dependencies?.logger ?? defaultLogger;
   }
@@ -154,25 +235,117 @@ export class MedicineResearchService {
       );
     }
 
-    const startedAt = Date.now();
+    const startedAt = this.now();
+    const identity = await buildCanonicalResearchIdentity(input, {
+      compositionStore: this.compositionStore,
+      skipCatalogueLookup: this.skipCatalogueLookup,
+    });
 
+    // 1. Check persistent cache (unless explicitly bypassed)
+    if (this.cacheStore && !input.bypassCache) {
+      const cached = await this.cacheStore.get(identity.cacheKey, identity, this.now());
+      if (cached) {
+        const durationMs = Math.max(0, this.now() - startedAt);
+        this.log.info(
+          {
+            event: 'medicine_research.cache.hit',
+            cacheKey: identity.cacheKey,
+            keyType: identity.keyType,
+            dosageForm: identity.dosageForm,
+            route: identity.route,
+            researchStatus: cached.researchStatus,
+            researchScope: cached.researchScope,
+            durationMs,
+          },
+          'Medicine research served from persistent canonical formulation cache',
+        );
+        return {
+          provider: 'gemini',
+          model: cached.model,
+          promptVersion: cached.promptVersion,
+          durationMs,
+          attempts: 0,
+          research: cached.research,
+          cache: {
+            hit: true,
+            key: cached.cacheKey,
+            keyType: identity.keyType,
+            canonicalIdentitySummary: cached.canonicalIdentitySummary,
+            status: cached.researchStatus,
+            scope: cached.researchScope,
+            cachedAt: cached.cachedAt,
+            expiresAt: cached.expiresAt,
+          },
+          privacyNotice: MEDICINE_RESEARCH_PRIVACY_NOTICE,
+        };
+      }
+    }
+
+    // 2. Single-flight deduplication for simultaneous identical canonical lookups
+    const inFlightKey = `${identity.cacheKey}|${this.useGeminiGoogleSearch ? 'gs' : 'reg'}`;
+    if (!input.bypassCache) {
+      const existingInFlight = this.inFlightRequests.get(inFlightKey);
+      if (existingInFlight) {
+        this.log.info(
+          {
+            event: 'medicine_research.lookup.coalesced',
+            cacheKey: identity.cacheKey,
+            keyType: identity.keyType,
+          },
+          'Coalescing concurrent identical medicine research request onto in-flight lookup',
+        );
+        return existingInFlight;
+      }
+    }
+
+    const executionPromise = this.executeFreshResearch(input, identity, startedAt, options).finally(
+      () => {
+        if (this.inFlightRequests.get(inFlightKey) === executionPromise) {
+          this.inFlightRequests.delete(inFlightKey);
+        }
+      },
+    );
+
+    if (!input.bypassCache) {
+      this.inFlightRequests.set(inFlightKey, executionPromise);
+    }
+
+    return executionPromise;
+  }
+
+  private async executeFreshResearch(
+    input: MedicineResearchRequestInput,
+    identity: CanonicalResearchIdentity,
+    startedAt: number,
+    options?: { signal?: AbortSignal },
+  ): Promise<MedicineResearchResponse> {
     let retrieval: RegulatoryRetrievalResult | null = null;
     if (!this.useGeminiGoogleSearch) {
       retrieval = await this.retriever.retrieveAuthoritativeMonographs(input, {
         signal: options?.signal,
+        identity,
       });
 
       // Never fall back to ungrounded model memory when 0 authoritative external sources were retrieved
+      // Never cache UNAVAILABLE outcomes so future lookups can retry when monographs become available
       if (retrieval.documents.length === 0) {
         const emptyValidated = validateAndGroundMedicineResearch(
           buildEmptyUnavailableRaw(retrieval.retrievalNotes),
           input,
           { webSearchQueries: retrieval.queriesExecuted, groundingChunks: [] },
+          new Date(this.now()).toISOString(),
+          {
+            identity,
+            researchScope: 'INGREDIENT_LEVEL',
+            partialCombinationCoverage: false,
+            uncoveredSalts: retrieval.uncoveredSalts,
+          },
         );
-        const durationMs = Math.max(0, Date.now() - startedAt);
+        const durationMs = Math.max(0, this.now() - startedAt);
         this.log.info(
           {
             event: 'medicine_research.lookup.no_authoritative_sources',
+            cacheKey: identity.cacheKey,
             model: this.provider.getModel(),
             durationMs,
             queriesExecuted: retrieval.queriesExecuted.length,
@@ -186,6 +359,16 @@ export class MedicineResearchService {
           durationMs,
           attempts: 0,
           research: emptyValidated,
+          cache: {
+            hit: false,
+            key: identity.cacheKey,
+            keyType: identity.keyType,
+            canonicalIdentitySummary: identity.canonicalIdentitySummary,
+            status: 'NOT_CACHED',
+            scope: 'INGREDIENT_LEVEL',
+            cachedAt: null,
+            expiresAt: null,
+          },
           privacyNotice: MEDICINE_RESEARCH_PRIVACY_NOTICE,
         };
       }
@@ -195,17 +378,23 @@ export class MedicineResearchService {
       input,
       retrieval?.documents,
       retrieval?.retrievalNotes,
+      identity,
     );
 
     this.log.info(
       {
         event: 'medicine_research.lookup.started',
+        cacheKey: identity.cacheKey,
+        keyType: identity.keyType,
+        dosageForm: identity.dosageForm,
+        route: identity.route,
         model: this.provider.getModel(),
         promptVersion: MEDICINE_RESEARCH_PROMPT_VERSION,
         groundingMode: this.useGeminiGoogleSearch ? 'gemini_google_search' : 'openfda_dailymed',
         retrievedDocCount: retrieval?.documents.length ?? 0,
-        hasSalts: Boolean(input.salts && input.salts.length > 0),
-        hasManufacturer: Boolean(input.manufacturerName),
+        hasSalts: identity.salts.length > 0,
+        hasManufacturer: Boolean(identity.secondaryManufacturerName),
+        cacheHit: false,
       },
       'Starting grounded Gemini medicine information research',
     );
@@ -228,12 +417,13 @@ export class MedicineResearchService {
         this.log.warn(
           {
             event: 'medicine_research.lookup.provider_failed',
+            cacheKey: identity.cacheKey,
             code: error.code,
             statusCode: error.statusCode,
             providerStatus: error.providerStatus,
-            durationMs: Date.now() - startedAt,
+            durationMs: this.now() - startedAt,
           },
-          'Grounded medicine research failed at Gemini provider',
+          'Grounded medicine research failed at Gemini provider (not cached)',
         );
         throw new AppError(error.statusCode, error.code, error.message);
       }
@@ -289,10 +479,10 @@ export class MedicineResearchService {
       rawResearch = legacyParsed.data;
     }
 
-    // Enforce COMPOSITION_ONLY_MATCH if adjunct/probiotic salts were not covered by the regulatory monograph
+    // Enforce COMPOSITION_ONLY_MATCH if adjunct/probiotic salts were not covered or partial combination coverage occurred
     if (
       retrieval &&
-      retrieval.uncoveredSalts.length > 0 &&
+      (retrieval.uncoveredSalts.length > 0 || retrieval.partialCombinationCoverage) &&
       rawResearch.identityVerification.formulationMatchStatus === 'EXACT_MATCH'
     ) {
       rawResearch = {
@@ -302,7 +492,9 @@ export class MedicineResearchService {
           formulationMatchStatus: 'COMPOSITION_ONLY_MATCH',
           verificationNote: [
             rawResearch.identityVerification.verificationNote,
-            `Note: Official regulatory monograph covers core active ingredients only and does not include ${retrieval.uncoveredSalts.join(', ')}.`,
+            retrieval.uncoveredSalts.length > 0
+              ? `Note: Official regulatory monograph covers core active ingredients only and does not include ${retrieval.uncoveredSalts.join(', ')}.`
+              : 'Note: Official regulatory monograph matches at the ingredient level rather than the exact combination/brand.',
           ]
             .filter(Boolean)
             .join(' '),
@@ -314,16 +506,76 @@ export class MedicineResearchService {
       ? providerResult.groundingMetadata
       : buildGroundingMetadataFromRegulatoryDocs(retrieval!);
 
+    const nowMs = this.now();
+    const retrievedAtIso = new Date(nowMs).toISOString();
+    const matchScope: ResearchMatchScope =
+      retrieval?.matchScope ??
+      (rawResearch.identityVerification.formulationMatchStatus === 'EXACT_MATCH'
+        ? 'PRODUCT_SPECIFIC'
+        : 'INGREDIENT_LEVEL');
+
     const validated = validateAndGroundMedicineResearch(
       rawResearch,
       input,
       groundingMetadata,
+      retrievedAtIso,
+      {
+        identity,
+        researchScope: matchScope,
+        partialCombinationCoverage: retrieval?.partialCombinationCoverage,
+        uncoveredSalts: retrieval?.uncoveredSalts,
+      },
     );
 
-    const durationMs = Math.max(0, Date.now() - startedAt);
+    const cacheDecision = evaluateCacheability(validated);
+    let cachedAt: string | null = null;
+    let expiresAt: string | null = null;
+
+    if (this.cacheStore && cacheDecision.cacheable && cacheDecision.status !== 'NOT_CACHED') {
+      const ttlMs =
+        cacheDecision.status === 'COMPLETE' ? this.completeCacheTtlMs : this.partialCacheTtlMs;
+      cachedAt = retrievedAtIso;
+      expiresAt = new Date(nowMs + ttlMs).toISOString();
+      const record: CachedMedicineResearchRecord = {
+        cacheKey: identity.cacheKey,
+        cacheVersion: identity.cacheVersion,
+        canonicalIdentitySummary: identity.canonicalIdentitySummary,
+        dosageForm: identity.dosageForm,
+        route: identity.route,
+        concentrationBasis: identity.concentrationBasis,
+        researchStatus: cacheDecision.status,
+        researchScope: validated.researchScope,
+        missingFields: validated.missingFields,
+        sourceUrls: validated.sources.map((s) => s.url),
+        model: providerResult.model,
+        promptVersion: MEDICINE_RESEARCH_PROMPT_VERSION,
+        retrievedAt: retrievedAtIso,
+        cachedAt,
+        expiresAt,
+        research: validated,
+      };
+      try {
+        await this.cacheStore.set(record);
+      } catch (cacheError) {
+        this.log.warn(
+          {
+            event: 'medicine_research.cache.write_failed',
+            cacheKey: identity.cacheKey,
+            message: cacheError instanceof Error ? cacheError.message : 'Unknown cache write error',
+          },
+          'Failed to persist medicine research cache entry (returning live result safely)',
+        );
+      }
+    }
+
+    const durationMs = Math.max(0, this.now() - startedAt);
     this.log.info(
       {
         event: 'medicine_research.lookup.succeeded',
+        cacheKey: identity.cacheKey,
+        cacheStored: Boolean(cachedAt),
+        cacheStatus: cacheDecision.status,
+        researchScope: validated.researchScope,
         model: providerResult.model,
         durationMs,
         groundedWithWebSearch: validated.groundedWithWebSearch,
@@ -341,6 +593,16 @@ export class MedicineResearchService {
       durationMs,
       attempts: providerResult.attempts,
       research: validated,
+      cache: {
+        hit: false,
+        key: identity.cacheKey,
+        keyType: identity.keyType,
+        canonicalIdentitySummary: identity.canonicalIdentitySummary,
+        status: cachedAt ? cacheDecision.status : 'NOT_CACHED',
+        scope: validated.researchScope,
+        cachedAt,
+        expiresAt,
+      },
       privacyNotice: MEDICINE_RESEARCH_PRIVACY_NOTICE,
     };
   }
@@ -356,6 +618,12 @@ export async function researchMedicineInfo(
     dependencies &&
     (dependencies.provider ||
       dependencies.retriever ||
+      dependencies.cacheStore !== undefined ||
+      dependencies.compositionStore ||
+      dependencies.skipCatalogueLookup !== undefined ||
+      dependencies.completeCacheTtlMs !== undefined ||
+      dependencies.partialCacheTtlMs !== undefined ||
+      dependencies.now ||
       dependencies.useGeminiGoogleSearch !== undefined ||
       dependencies.logger)
   ) {

@@ -7,11 +7,12 @@ import type {
   GeminiRawInvoiceLineItem,
   GeminiRawInvoiceResponse,
   InvoiceDateValue,
+  InvoiceDocumentClassification,
   InvoiceExtractedField,
 } from './purchase-invoice.schemas.js';
 
 export interface InvoiceValidationIssue {
-  scope: 'HEADER' | 'LINE_ITEM';
+  scope: 'HEADER' | 'LINE_ITEM' | 'DOCUMENT';
   lineIndex?: number;
   field: string;
   code: string;
@@ -19,10 +20,17 @@ export interface InvoiceValidationIssue {
   message: string;
 }
 
+export interface ValidatedInvoiceDocumentClassification extends InvoiceDocumentClassification {
+  requiresDocumentReview: boolean;
+}
+
 export interface CalculatedLineCommercials {
   /** Combined GST % derived either directly from printed gstPercent or deterministically from SGST+CGST / IGST. */
   effectiveGstPercent: number | null;
   effectiveGstSource: 'PRINTED_GST' | 'CALCULATED_SGST_PLUS_CGST' | 'PRINTED_IGST' | 'NONE';
+  /** Effective discount % either printed on the line or transparently derived from invoice-level totalDiscountAmount / subTotal. */
+  effectiveDiscountPercent: number | null;
+  effectiveDiscountSource: 'PRINTED_LINE_DISCOUNT' | 'CALCULATED_FROM_HEADER_DISCOUNT' | 'NONE';
   /** Derived scheme text e.g. "50+10" when both paid qty and free qty are printed. */
   derivedScheme: string | null;
   derivedSchemeSource: 'PRINTED' | 'CALCULATED_FROM_QTY_FREE' | 'NONE';
@@ -43,9 +51,14 @@ export interface ValidatedInvoiceTotals {
   calculatedGstSum: number | null;
   calculatedGstSource: 'PRINTED_TOTAL_GST' | 'CALCULATED_CGST_SGST_IGST' | 'NONE';
   calculatedLineAmountSum: number | null;
+  impliedHeaderDiscountPercent: number | null;
+  expectedNetTotal: number | null;
+  roundingDifference: number | null;
+  roundingExplanation: string | null;
 }
 
 export interface ValidatedInvoiceExtraction {
+  documentClassification: ValidatedInvoiceDocumentClassification;
   header: GeminiRawInvoiceHeader;
   calculatedTotals: ValidatedInvoiceTotals;
   lineItems: ValidatedInvoiceLineItem[];
@@ -203,6 +216,104 @@ function validateInvoiceDateField(
   };
 }
 
+const PACKAGING_ONLY_EVIDENCE_PATTERN =
+  /\b(?:schedule\s+h1?\s*prescription|each\s+(?:film\s+coated\s+)?(?:tablet|capsule|5\s*ml)\s+contains|manufactured\s+(?:by|for)\s*[:.]|mfd\.?\s+in\s+india\s+by|per\s+\d+\s+(?:tablets?|capsules?)|mfg\.?\s*date|keep\s+(?:the\s+)?medicine\s+out\s+of\s+reach\s+of\s+children|shake\s+well\s+before)\b/i;
+
+function evaluateDocumentClassification(
+  raw: GeminiRawInvoiceResponse,
+  header: GeminiRawInvoiceHeader,
+  lineItems: readonly ValidatedInvoiceLineItem[],
+  issues: InvoiceValidationIssue[],
+): ValidatedInvoiceDocumentClassification {
+  const rawClass: InvoiceDocumentClassification = raw.documentClassification ?? {
+    documentType: 'PURCHASE_INVOICE',
+    confidence: 'MEDIUM',
+    reason: 'Invoice structure evaluated from extracted fields.',
+    detectedIndicators: [],
+  };
+
+  // Deterministic cross-check: catch medicine carton side panels or bottle labels
+  // even if the LLM mistakenly tried to treat them as a purchase invoice.
+  const allEvidenceText = [
+    rawClass.reason ?? '',
+    ...rawClass.detectedIndicators,
+    header.supplierName.evidenceText ?? '',
+    header.supplierAddress.evidenceText ?? '',
+    ...lineItems.map((li) => li.printed.productDescription.evidenceText ?? ''),
+  ].join(' ');
+
+  const hasInvoiceCommercialSignals = Boolean(
+    header.invoiceNumber.value ||
+      header.supplierGstin.value ||
+      header.taxableAmount.value !== null ||
+      header.invoiceTotal.value !== null ||
+      lineItems.some(
+        (li) =>
+          li.printed.purchaseRate.value !== null ||
+          li.printed.netLineAmount.value !== null ||
+          li.calculated.effectiveGstPercent !== null,
+      ),
+  );
+
+  let documentType = rawClass.documentType;
+  let confidence = rawClass.confidence;
+  let reason = rawClass.reason;
+  const detectedIndicators = [...rawClass.detectedIndicators];
+
+  if (
+    documentType === 'PURCHASE_INVOICE' &&
+    !hasInvoiceCommercialSignals &&
+    PACKAGING_ONLY_EVIDENCE_PATTERN.test(allEvidenceText)
+  ) {
+    documentType = 'MEDICINE_PACKAGING';
+    confidence = 'HIGH';
+    reason =
+      'Deterministic guard detected medicine packaging text (composition/Schedule H/manufacturing panel) without invoice number, GSTIN, purchase rate, or bill totals.';
+    detectedIndicators.push('Deterministic packaging-panel override');
+  } else if (
+    documentType === 'PURCHASE_INVOICE' &&
+    !hasInvoiceCommercialSignals &&
+    lineItems.length === 0
+  ) {
+    confidence = 'LOW';
+    reason =
+      'No invoice number, supplier GSTIN, commercial rate, or bill totals were detected. Verify that this image is a purchase invoice.';
+  }
+
+  const requiresDocumentReview =
+    documentType !== 'PURCHASE_INVOICE' || confidence === 'LOW';
+
+  if (documentType !== 'PURCHASE_INVOICE') {
+    issues.push({
+      scope: 'DOCUMENT',
+      field: 'documentClassification',
+      code: 'NON_INVOICE_DOCUMENT_DETECTED',
+      severity: 'ERROR',
+      message:
+        documentType === 'MEDICINE_PACKAGING' || documentType === 'MEDICINE_LABEL'
+          ? `Uploaded image looks like ${documentType === 'MEDICINE_LABEL' ? 'a medicine bottle/label' : 'medicine packaging (carton/box panel)'}, not a distributor purchase invoice. Use Medicine Packaging OCR instead.`
+          : 'Uploaded image could not be verified as a distributor purchase invoice. Capture a clear full-page photo of the GST invoice.',
+    });
+  } else if (confidence === 'LOW') {
+    issues.push({
+      scope: 'DOCUMENT',
+      field: 'documentClassification',
+      code: 'UNCERTAIN_DOCUMENT_CLASSIFICATION',
+      severity: 'WARNING',
+      message:
+        'Document classification confidence is low; confirm that this image is a distributor purchase invoice before saving.',
+    });
+  }
+
+  return {
+    documentType,
+    confidence,
+    reason,
+    detectedIndicators,
+    requiresDocumentReview,
+  };
+}
+
 export function validateInvoiceDeterministically(
   raw: GeminiRawInvoiceResponse,
   imageCount: number,
@@ -274,6 +385,37 @@ export function validateInvoiceDeterministically(
         (header.igstAmount.value ?? 0),
     );
     calculatedGstSource = 'CALCULATED_CGST_SGST_IGST';
+  }
+
+  // First pass: calculate printed line-amount sum so we can transparently derive invoice-level discount %
+  // when discount is printed only in the bottom summary table (e.g., DISC. 422.75 on SUB TOTAL 8900.00 = 4.75%)
+  const rawLineAmounts = raw.lineItems
+    .map((li) => li.netLineAmount.value)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  const preCalculatedLineSum =
+    rawLineAmounts.length > 0 ? round2(rawLineAmounts.reduce((a, b) => a + b, 0)) : null;
+
+  const anyLineHasPrintedDiscount = raw.lineItems.some(
+    (li) => li.discountPercent.value !== null && li.discountPercent.value > 0,
+  );
+  let impliedHeaderDiscountPercent: number | null = null;
+  if (
+    !anyLineHasPrintedDiscount &&
+    header.totalDiscountAmount.value !== null &&
+    header.totalDiscountAmount.value > 0
+  ) {
+    const discountBase =
+      preCalculatedLineSum && preCalculatedLineSum > 0
+        ? preCalculatedLineSum
+        : header.taxableAmount.value !== null && header.taxableAmount.value >= 0
+          ? round2(header.taxableAmount.value + header.totalDiscountAmount.value)
+          : null;
+    if (discountBase && discountBase > 0) {
+      const pct = round2((header.totalDiscountAmount.value / discountBase) * 100);
+      if (pct > 0 && pct <= 100) {
+        impliedHeaderDiscountPercent = pct;
+      }
+    }
   }
 
   const lineItems: ValidatedInvoiceLineItem[] = raw.lineItems.map((item, idx) => {
@@ -363,6 +505,17 @@ export function validateInvoiceDeterministically(
       effectiveGstSource = 'NONE';
     }
 
+    // Deterministic discount % derivation (never overwrites printed.discountPercent!)
+    let effectiveDiscountPercent: number | null = null;
+    let effectiveDiscountSource: CalculatedLineCommercials['effectiveDiscountSource'] = 'NONE';
+    if (printed.discountPercent.value !== null) {
+      effectiveDiscountPercent = round2(printed.discountPercent.value);
+      effectiveDiscountSource = 'PRINTED_LINE_DISCOUNT';
+    } else if (impliedHeaderDiscountPercent !== null) {
+      effectiveDiscountPercent = impliedHeaderDiscountPercent;
+      effectiveDiscountSource = 'CALCULATED_FROM_HEADER_DISCOUNT';
+    }
+
     // Deterministic scheme derivation (only when free qty > 0 or schemeText printed)
     let derivedScheme: string | null = null;
     let derivedSchemeSource: CalculatedLineCommercials['derivedSchemeSource'] = 'NONE';
@@ -409,7 +562,7 @@ export function validateInvoiceDeterministically(
       commercialMetrics = calculateCommercialMetrics(
         printed.purchaseRate.value,
         printed.mrp.value,
-        printed.discountPercent.value ?? 0,
+        effectiveDiscountPercent ?? 0,
         derivedScheme,
         effectiveGstPercent ?? 0,
       );
@@ -423,6 +576,8 @@ export function validateInvoiceDeterministically(
       calculated: {
         effectiveGstPercent,
         effectiveGstSource,
+        effectiveDiscountPercent,
+        effectiveDiscountSource,
         derivedScheme,
         derivedSchemeSource,
         expectedGrossAmount,
@@ -432,11 +587,44 @@ export function validateInvoiceDeterministically(
     };
   });
 
+  const documentClassification = evaluateDocumentClassification(
+    raw,
+    header,
+    lineItems,
+    globalIssues,
+  );
+
   const lineAmounts = lineItems
     .map((li) => li.printed.netLineAmount.value)
     .filter((v): v is number => v !== null);
   const calculatedLineAmountSum =
     lineAmounts.length > 0 ? round2(lineAmounts.reduce((a, b) => a + b, 0)) : null;
+
+  // Transparently compute expected net total and explain any rounding difference without forcing totals to match
+  let expectedNetTotal: number | null = null;
+  let roundingDifference: number | null = null;
+  let roundingExplanation: string | null = null;
+
+  if (header.taxableAmount.value !== null && calculatedGstSum !== null) {
+    expectedNetTotal = round2(
+      header.taxableAmount.value + calculatedGstSum + (header.otherCharges.value ?? 0),
+    );
+    if (header.invoiceTotal.value !== null) {
+      roundingDifference = round2(header.invoiceTotal.value - expectedNetTotal);
+      if (Math.abs(roundingDifference) > 0 && Math.abs(roundingDifference) <= 1.0) {
+        roundingExplanation = `Printed Party Total (₹${header.invoiceTotal.value.toFixed(2)}) reflects a ₹${roundingDifference.toFixed(2)} rounding adjustment compared to calculated Net Total (₹${expectedNetTotal.toFixed(2)}).`;
+      } else if (Math.abs(roundingDifference) > 1.0) {
+        roundingExplanation = `Printed Party Total (₹${header.invoiceTotal.value.toFixed(2)}) differs from calculated Net Total (₹${expectedNetTotal.toFixed(2)}) by ₹${roundingDifference.toFixed(2)}; verify discount, charges, or tax lines.`;
+        globalIssues.push({
+          scope: 'HEADER',
+          field: 'invoiceTotal',
+          code: 'INVOICE_TOTAL_VARIANCE',
+          severity: 'WARNING',
+          message: roundingExplanation,
+        });
+      }
+    }
+  }
 
   const criticalHeaderMissing = [
     header.supplierName,
@@ -456,11 +644,16 @@ export function validateInvoiceDeterministically(
   }, 0);
 
   return {
+    documentClassification,
     header,
     calculatedTotals: {
       calculatedGstSum,
       calculatedGstSource,
       calculatedLineAmountSum,
+      impliedHeaderDiscountPercent,
+      expectedNetTotal,
+      roundingDifference,
+      roundingExplanation,
     },
     lineItems,
     validationIssues: globalIssues,

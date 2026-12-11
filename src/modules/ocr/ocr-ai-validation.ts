@@ -1,9 +1,13 @@
 import {
   AI_EXTRACTION_FIELD_NAMES,
   type AiAmbiguity,
+  type AiAnyExtractionFieldName,
   type AiCompositionSaltUnit,
+  type AiConcentrationBasisValue,
   type AiConflict,
+  type AiContainerTypeValue,
   type AiDateValue,
+  type AiDocumentClassification,
   type AiDosageFormValue,
   type AiExtractedField,
   type AiExtractionFieldName,
@@ -20,7 +24,7 @@ import {
 export type AssistedExtractionStatus = 'EXTRACTED' | 'PARTIAL' | 'AMBIGUOUS' | 'EMPTY';
 
 export interface DeterministicValidationIssue {
-  field: AiExtractionFieldName | 'ingredients';
+  field: AiAnyExtractionFieldName | 'ingredients' | 'documentClassification';
   code: string;
   message: string;
   sourceImageIndex?: number | null;
@@ -28,12 +32,17 @@ export interface DeterministicValidationIssue {
 }
 
 export interface ValidatedAiExtractionData {
+  documentClassification: AiDocumentClassification;
   medicineName: AiExtractedField<string>;
+  genericName: AiExtractedField<string>;
   compositionText: AiExtractedField<string>;
   ingredients: AiIngredientItem[];
   ingredientCount: number;
   strength: AiExtractedField<AiStrengthValue>;
   dosageForm: AiExtractedField<AiDosageFormValue>;
+  containerType: AiExtractedField<AiContainerTypeValue>;
+  routeOfAdministration: AiExtractedField<string>;
+  concentrationBasis: AiExtractedField<AiConcentrationBasisValue>;
   packQuantity: AiExtractedField<number>;
   packUnit: AiExtractedField<AiPackUnitValue>;
   batchNumber: AiExtractedField<string>;
@@ -42,6 +51,12 @@ export interface ValidatedAiExtractionData {
   mrp: AiExtractedField<AiMrpValue>;
   manufacturer: AiExtractedField<string>;
   marketer: AiExtractedField<string>;
+  storageInstructions: AiExtractedField<string>;
+  scheduleWarning: AiExtractedField<string>;
+  prescriptionRequired: AiExtractedField<boolean>;
+  mfgLicenseNumber: AiExtractedField<string>;
+  dosageDirectionsPrinted: AiExtractedField<string>;
+  safetyCautionsPrinted: AiExtractedField<string>;
 }
 
 export interface DeterministicValidationResult {
@@ -97,8 +112,20 @@ function compareDates(a: AiDateValue, b: AiDateValue): number {
 
 const VALID_AI_CERTAINTIES = new Set(['CLEAR', 'UNCERTAIN', 'UNREADABLE', 'NOT_VISIBLE']);
 
+function makeNotVisibleField<T>(): AiExtractedField<T> {
+  return {
+    value: null,
+    status: 'NOT_FOUND',
+    supportingText: null,
+    sourceImageIndex: null,
+    certainty: 'NOT_VISIBLE',
+    ambiguityNote: null,
+    unavailableReason: 'Field was not visible in the provided photograph(s).',
+  };
+}
+
 function sanitizeBaseField<T>(
-  fieldName: AiExtractionFieldName,
+  fieldName: AiAnyExtractionFieldName,
   rawField: AiExtractedField<T>,
   imageCount: number,
   issues: DeterministicValidationIssue[],
@@ -170,10 +197,10 @@ const DATE_INFERENCE_PATTERN =
   /\b(?:extrapolat\w*|assum\w*\s+shelf\s*life|standard\s+shelf\s*life|calculat\w*\s+from\s+(?:mfg|manufacturing)|infer\w*\s+from\s+(?:mfg|manufacturing|batch))\b/i;
 
 function computeFieldStatus<T>(
-  fieldName: AiExtractionFieldName,
+  fieldName: AiAnyExtractionFieldName,
   field: AiExtractedField<T>,
-  conflictFields: ReadonlySet<AiExtractionFieldName>,
-  ambiguityFields: ReadonlySet<AiExtractionFieldName>,
+  conflictFields: ReadonlySet<string>,
+  ambiguityFields: ReadonlySet<string>,
 ): { status: AiFieldStatus; unavailableReason: string | null } {
   if (conflictFields.has(fieldName)) {
     return {
@@ -779,6 +806,26 @@ function validateIngredients(
   return validIngredients;
 }
 
+function extractConcentrationBasisFromCompositionText(
+  compositionText: string | null,
+): AiConcentrationBasisValue | null {
+  if (!compositionText) return null;
+  const match = compositionText.match(
+    /\beach\s+(\d+(?:\.\d+)?)?\s*(ml|g|gm)\s+contains\b/i,
+  );
+  if (!match) return null;
+  const perAmount = match[1] ? Number(match[1]) : 1;
+  const rawPerUnit = match[2]!.trim();
+  const perUnit = expectedUnitFromRawUnit(rawPerUnit);
+  if (!Number.isFinite(perAmount) || perAmount <= 0 || !perUnit) return null;
+  return {
+    rawText: match[0].trim(),
+    perAmount,
+    perUnit,
+    rawPerUnit,
+  };
+}
+
 /**
  * Applies deterministic pharmaceutical safety validation on top of Zod-validated
  * Gemini structured output. The LLM can never override deterministic rules.
@@ -789,18 +836,98 @@ export function validateAiExtractionDeterministically(
 ): DeterministicValidationResult {
   const validationErrors: DeterministicValidationIssue[] = [];
 
+  const documentClassification: AiDocumentClassification = raw.documentClassification ?? {
+    documentType: 'MEDICINE_PACKAGING',
+    confidence: 'MEDIUM',
+    reason: 'Default medicine packaging classification.',
+    detectedIndicators: [],
+  };
+
+  if (documentClassification.documentType === 'PURCHASE_INVOICE') {
+    validationErrors.push({
+      field: 'documentClassification',
+      code: 'DOCUMENT_TYPE_MISMATCH',
+      message:
+        'Uploaded image appears to be a distributor purchase invoice rather than medicine packaging. Use Scan Purchase Invoice instead.',
+      sourceImageIndex: 0,
+      supportingText: documentClassification.reason,
+    });
+  } else if (documentClassification.documentType === 'UNRECOGNIZED') {
+    validationErrors.push({
+      field: 'documentClassification',
+      code: 'DOCUMENT_UNRECOGNIZED',
+      message:
+        'Uploaded image could not be recognized as medicine packaging or a medicine label.',
+      sourceImageIndex: 0,
+      supportingText: documentClassification.reason,
+    });
+  }
+
   const medicineName = sanitizeBaseField('medicineName', raw.medicineName, imageCount, validationErrors);
+  const genericName = raw.genericName
+    ? sanitizeBaseField('genericName', raw.genericName, imageCount, validationErrors)
+    : makeNotVisibleField<string>();
   const compositionText = sanitizeBaseField('compositionText', raw.compositionText, imageCount, validationErrors);
-  const strength = validateStrengthField(
+  let strength = validateStrengthField(
     sanitizeBaseField('strength', raw.strength, imageCount, validationErrors),
     validationErrors,
   );
   const dosageForm = sanitizeBaseField('dosageForm', raw.dosageForm, imageCount, validationErrors);
+  const containerType = raw.containerType
+    ? sanitizeBaseField('containerType', raw.containerType, imageCount, validationErrors)
+    : makeNotVisibleField<AiContainerTypeValue>();
+  const routeOfAdministration = raw.routeOfAdministration
+    ? sanitizeBaseField('routeOfAdministration', raw.routeOfAdministration, imageCount, validationErrors)
+    : makeNotVisibleField<string>();
+
+  let concentrationBasis = raw.concentrationBasis
+    ? sanitizeBaseField('concentrationBasis', raw.concentrationBasis, imageCount, validationErrors)
+    : makeNotVisibleField<AiConcentrationBasisValue>();
+
+  // If compositionText explicitly states "Each 5ml contains" / "Each ml contains", preserve verbatim basis
+  if (!concentrationBasis.value && compositionText.value) {
+    const inferredBasis = extractConcentrationBasisFromCompositionText(
+      compositionText.supportingText ?? compositionText.value,
+    );
+    if (inferredBasis) {
+      concentrationBasis = {
+        value: inferredBasis,
+        supportingText: inferredBasis.rawText,
+        sourceImageIndex: compositionText.sourceImageIndex,
+        certainty: compositionText.certainty,
+        ambiguityNote: null,
+      };
+    }
+  }
+
   const packQuantity = sanitizeBaseField('packQuantity', raw.packQuantity, imageCount, validationErrors);
   const packUnit = validatePackUnitConsistency(
     sanitizeBaseField('packUnit', raw.packUnit, imageCount, validationErrors),
     validationErrors,
   );
+
+  // Guard against mistaking concentration denominator ("Each 5 ml contains") for pack volume
+  if (
+    packQuantity.value !== null &&
+    packUnit.value?.unit === 'ML' &&
+    packQuantity.supportingText &&
+    /\beach\s+\d*(?:\.\d+)?\s*ml\s+contains\b/i.test(packQuantity.supportingText)
+  ) {
+    validationErrors.push({
+      field: 'packQuantity',
+      code: 'CONCENTRATION_BASIS_CONFUSED_WITH_PACK_VOLUME',
+      message:
+        'Rejected pack volume extracted from "Each X ml contains" concentration header; bottle volume must be read separately.',
+      sourceImageIndex: packQuantity.sourceImageIndex,
+      supportingText: packQuantity.supportingText,
+    });
+    packQuantity.value = null;
+    packQuantity.certainty = 'UNCERTAIN';
+    packQuantity.ambiguityNote =
+      packQuantity.ambiguityNote ??
+      'Concentration basis (per 5 ml) must not be confused with total bottle volume.';
+  }
+
   const batchNumber = validateBatchField(
     sanitizeBaseField('batchNumber', raw.batchNumber, imageCount, validationErrors),
     validationErrors,
@@ -827,6 +954,38 @@ export function validateAiExtractionDeterministically(
     validationErrors,
   );
 
+  const storageInstructions = raw.storageInstructions
+    ? sanitizeBaseField('storageInstructions', raw.storageInstructions, imageCount, validationErrors)
+    : makeNotVisibleField<string>();
+  const scheduleWarning = raw.scheduleWarning
+    ? sanitizeBaseField('scheduleWarning', raw.scheduleWarning, imageCount, validationErrors)
+    : makeNotVisibleField<string>();
+  let prescriptionRequired = raw.prescriptionRequired
+    ? sanitizeBaseField('prescriptionRequired', raw.prescriptionRequired, imageCount, validationErrors)
+    : makeNotVisibleField<boolean>();
+  if (
+    prescriptionRequired.value === null &&
+    scheduleWarning.value &&
+    /\b(?:schedule\s*h1?|schedule\s*x|rx|prescription\s+drug)\b/i.test(scheduleWarning.value)
+  ) {
+    prescriptionRequired = {
+      value: true,
+      supportingText: scheduleWarning.supportingText ?? scheduleWarning.value,
+      sourceImageIndex: scheduleWarning.sourceImageIndex,
+      certainty: scheduleWarning.certainty,
+      ambiguityNote: null,
+    };
+  }
+  const mfgLicenseNumber = raw.mfgLicenseNumber
+    ? sanitizeBaseField('mfgLicenseNumber', raw.mfgLicenseNumber, imageCount, validationErrors)
+    : makeNotVisibleField<string>();
+  const dosageDirectionsPrinted = raw.dosageDirectionsPrinted
+    ? sanitizeBaseField('dosageDirectionsPrinted', raw.dosageDirectionsPrinted, imageCount, validationErrors)
+    : makeNotVisibleField<string>();
+  const safetyCautionsPrinted = raw.safetyCautionsPrinted
+    ? sanitizeBaseField('safetyCautionsPrinted', raw.safetyCautionsPrinted, imageCount, validationErrors)
+    : makeNotVisibleField<string>();
+
   // Cross-field manufacturing vs expiry date consistency check (mirrors Phase 2 localOcrParser)
   if (
     manufacturingDate.value &&
@@ -842,12 +1001,61 @@ export function validateAiExtractionDeterministically(
     });
   }
 
-  const ingredients = validateIngredients(
+  let ingredients = validateIngredients(
     compositionText,
     raw.ingredients,
     imageCount,
     validationErrors,
   );
+
+  // Propagate verbatim liquid concentration basis (e.g. "Each 5ml contains") onto ingredients & strength
+  // when printed on the label but omitted from per-ingredient ratio fields.
+  if (concentrationBasis.value) {
+    const basis = concentrationBasis.value;
+    ingredients = ingredients.map((ing) => {
+      if (ing.amount !== null && ing.unit !== null && (ing.perAmount === null || ing.perAmount === undefined)) {
+        return {
+          ...ing,
+          perAmount: basis.perAmount,
+          perUnit: basis.rawPerUnit,
+        };
+      }
+      return ing;
+    });
+
+    if (strength.value && strength.value.components.length > 0) {
+      let mutatedStrength = false;
+      const updatedComponents = strength.value.components.map((comp) => {
+        if (comp.perAmount === null && comp.perUnit === null) {
+          mutatedStrength = true;
+          const denomText = `${basis.perAmount === 1 ? '' : `${basis.perAmount} `}${basis.rawPerUnit}`;
+          const formatted = comp.formatted.includes('/')
+            ? comp.formatted
+            : `${comp.formatted}/${denomText}`;
+          return {
+            ...comp,
+            perAmount: basis.perAmount,
+            perUnit: basis.perUnit,
+            rawPerUnit: basis.rawPerUnit,
+            formatted,
+          };
+        }
+        return comp;
+      });
+      if (mutatedStrength) {
+        const displayText = strength.value.displayText.includes('/')
+          ? strength.value.displayText
+          : updatedComponents.map((c) => c.formatted).join(' + ');
+        strength = {
+          ...strength,
+          value: {
+            displayText,
+            components: updatedComponents,
+          },
+        };
+      }
+    }
+  }
 
   // Deterministic cross-check: flag if ingredients[] contains biological/probiotic strengths
   // (spores / CFU) that were omitted from structured strength.components[]
@@ -876,11 +1084,11 @@ export function validateAiExtractionDeterministically(
     }
   }
 
-  const conflictFields = new Set<AiExtractionFieldName>(raw.conflicts.map((c) => c.field));
-  const ambiguityFields = new Set<AiExtractionFieldName>(raw.ambiguities.map((a) => a.field));
+  const conflictFields = new Set<string>(raw.conflicts.map((c) => c.field));
+  const ambiguityFields = new Set<string>(raw.ambiguities.map((a) => a.field));
 
   const attachStatus = <T>(
-    fieldName: AiExtractionFieldName,
+    fieldName: AiAnyExtractionFieldName,
     field: AiExtractedField<T>,
   ): AiExtractedField<T> => {
     const computed = computeFieldStatus(fieldName, field, conflictFields, ambiguityFields);
@@ -892,12 +1100,17 @@ export function validateAiExtractionDeterministically(
   };
 
   const extracted: ValidatedAiExtractionData = {
+    documentClassification,
     medicineName: attachStatus('medicineName', medicineName),
+    genericName: attachStatus('genericName', genericName),
     compositionText: attachStatus('compositionText', compositionText),
     ingredients,
     ingredientCount: ingredients.length,
     strength: attachStatus('strength', strength),
     dosageForm: attachStatus('dosageForm', dosageForm),
+    containerType: attachStatus('containerType', containerType),
+    routeOfAdministration: attachStatus('routeOfAdministration', routeOfAdministration),
+    concentrationBasis: attachStatus('concentrationBasis', concentrationBasis),
     packQuantity: attachStatus('packQuantity', packQuantity),
     packUnit: attachStatus('packUnit', packUnit),
     batchNumber: attachStatus('batchNumber', batchNumber),
@@ -906,6 +1119,12 @@ export function validateAiExtractionDeterministically(
     mrp: attachStatus('mrp', mrp),
     manufacturer: attachStatus('manufacturer', manufacturer),
     marketer: attachStatus('marketer', marketer),
+    storageInstructions: attachStatus('storageInstructions', storageInstructions),
+    scheduleWarning: attachStatus('scheduleWarning', scheduleWarning),
+    prescriptionRequired: attachStatus('prescriptionRequired', prescriptionRequired),
+    mfgLicenseNumber: attachStatus('mfgLicenseNumber', mfgLicenseNumber),
+    dosageDirectionsPrinted: attachStatus('dosageDirectionsPrinted', dosageDirectionsPrinted),
+    safetyCautionsPrinted: attachStatus('safetyCautionsPrinted', safetyCautionsPrinted),
   };
 
   const fieldValues: Record<AiExtractionFieldName, unknown> = {
@@ -935,7 +1154,8 @@ export function validateAiExtractionDeterministically(
   if (
     fieldsExtractedCount === 0 &&
     raw.ambiguities.length === 0 &&
-    raw.conflicts.length === 0
+    raw.conflicts.length === 0 &&
+    !validationErrors.some((e) => e.code === 'DOCUMENT_TYPE_MISMATCH')
   ) {
     status = 'EMPTY';
   } else if (

@@ -204,9 +204,17 @@ function decodeBase64Image(
  *   without enlargement, and encodes to JPEG at 80% quality.
  * - Never writes to disk, Cloudflare R2, or PostgreSQL; clears intermediate buffers.
  */
+export interface PreprocessImageOptions {
+  maxDimension?: number;
+  jpegQuality?: number;
+}
+
 export async function preprocessAssistedOcrImages(
   images: readonly IncomingAssistedImage[],
+  options?: PreprocessImageOptions,
 ): Promise<PreprocessedAssistedImage[]> {
+  const maxDimension = options?.maxDimension ?? TARGET_PREPROCESSED_MAX_DIMENSION;
+  const jpegQuality = options?.jpegQuality ?? TARGET_PREPROCESSED_JPEG_QUALITY;
   if (!Array.isArray(images) || images.length === 0) {
     throw new AppError(400, 'VALIDATION_ERROR', 'At least one packaging image is required.');
   }
@@ -336,12 +344,12 @@ export async function preprocessAssistedOcrImages(
         })
           .rotate()
           .resize({
-            width: TARGET_PREPROCESSED_MAX_DIMENSION,
-            height: TARGET_PREPROCESSED_MAX_DIMENSION,
+            width: maxDimension,
+            height: maxDimension,
             fit: 'inside',
             withoutEnlargement: true,
           })
-          .jpeg({ quality: TARGET_PREPROCESSED_JPEG_QUALITY })
+          .jpeg({ quality: jpegQuality })
           .toBuffer({ resolveWithObject: true });
 
         processedBuffer = output.data;

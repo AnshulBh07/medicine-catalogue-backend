@@ -1,7 +1,10 @@
 import { Prisma, type Batch, type CommercialDetails, type Medicine, type User } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
 import { prisma } from '../../lib/prisma.js';
-import { getLatestBatchForMedicine } from '../batches/batch.service.js';
+import {
+  getLatestBatchForMedicine,
+  getLatestBatchWithCommercialDetailsForMedicine,
+} from '../batches/batch.service.js';
 import type { CreateCommercialDetailsInput, UpdateCommercialDetailsInput } from './commercial-details.schemas.js';
 
 type MedicineReference = Pick<Medicine, 'id' | 'name'>;
@@ -181,7 +184,7 @@ export const getCommercialDetailsForMedicine = async (
   });
   if (!medicine) throw medicineNotFound();
 
-  const latestBatch = await getLatestBatchForMedicine(medicineId, db);
+  const latestBatch = await getLatestBatchWithCommercialDetailsForMedicine(medicineId, db);
   if (!latestBatch || !latestBatch.commercialDetails) {
     throw commercialDetailsNotFound();
   }
@@ -281,7 +284,7 @@ export const updateCommercialDetailsForMedicine = async (
   if (!medicine) throw medicineNotFound();
 
   return (db as unknown as typeof prisma).$transaction(async (tx) => {
-    const latestBatch = await getLatestBatchForMedicine(medicineId, tx);
+    const latestBatch = await getLatestBatchWithCommercialDetailsForMedicine(medicineId, tx);
 
     if (!latestBatch) {
       throw commercialDetailsNotFound();

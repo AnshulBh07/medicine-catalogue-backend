@@ -995,7 +995,7 @@ describe('Phase B: Gemini-Assisted Medicine Packaging Image Extraction', () => {
 
   describe('Phase G.1: Prompt v1.1.0 dot-matrix, expiry protection & biological strength rules', () => {
     it('enforces prompt v1.1.0 safety instructions for dot-matrix overprints, expiry protection, independent MFG/MRP reading, Eq. to preservation, and biological strength completeness', () => {
-      expect(MEDICINE_PACKAGING_PROMPT_VERSION).toBe('1.2.0');
+      expect(MEDICINE_PACKAGING_PROMPT_VERSION).toBe('1.3.0');
 
       // 1. Unreadable expiry must not be inferred or calculated
       expect(MEDICINE_PACKAGING_SYSTEM_INSTRUCTION).toMatch(/NEVER calculate expiry date from manufacturing date/i);

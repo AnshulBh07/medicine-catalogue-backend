@@ -125,6 +125,14 @@ const VERIFIED_SPELLING_EQUIVALENTS: Record<string, string> = {
   'lignocaine': 'lidocaine',
   'adrenaline': 'epinephrine',
   'noradrenaline': 'norepinephrine',
+  guaiphenesin: 'guaifenesin',
+  'cefalexin': 'cephalexin',
+  'ambroxol hcl': 'ambroxol hydrochloride',
+  'terbutaline sulphate': 'terbutaline sulfate',
+  'salbutamol sulphate': 'salbutamol sulfate',
+  'zinc sulphate': 'zinc sulfate',
+  'ferrous sulphate': 'ferrous sulfate',
+  'magnesium sulphate': 'magnesium sulfate',
 };
 
 /**
@@ -134,6 +142,9 @@ const LASA_BLOCKED_PAIRS: ReadonlyArray<readonly [string, string]> = [
   ['cefuroxime', 'cefotaxime'],
   ['cefixime', 'cefuroxime'],
   ['cefixime', 'cefotaxime'],
+  ['cefpodoxime', 'cefixime'],
+  ['cefpodoxime', 'cefuroxime'],
+  ['cefpodoxime', 'cefotaxime'],
   ['prednisone', 'prednisolone'],
   ['hydralazine', 'hydroxyzine'],
   ['vinblastine', 'vincristine'],
@@ -166,7 +177,14 @@ export function normalizeSaltNameForResolution(raw: string): string {
 }
 
 export function canonicalizeVerifiedSpelling(normalizedName: string): string {
-  return VERIFIED_SPELLING_EQUIVALENTS[normalizedName] ?? normalizedName;
+  const direct = VERIFIED_SPELLING_EQUIVALENTS[normalizedName];
+  if (direct) return direct;
+  // Pure British IP vs USAN spelling normalization for identical sulphate/sulfate & sulphur/sulfur ions
+  const britishNormalized = normalizedName
+    .replace(/\bsulphate\b/g, 'sulfate')
+    .replace(/\bsulphur\b/g, 'sulfur')
+    .replace(/\bhcl\b/g, 'hydrochloride');
+  return VERIFIED_SPELLING_EQUIVALENTS[britishNormalized] ?? britishNormalized;
 }
 
 export function mapRawIngredientUnitToCanonical(

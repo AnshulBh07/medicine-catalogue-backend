@@ -124,8 +124,32 @@ export const invoiceLineItemRawSchema = z
   })
   .strict();
 
+export const INVOICE_DOCUMENT_TYPES = [
+  'PURCHASE_INVOICE',
+  'MEDICINE_PACKAGING',
+  'MEDICINE_LABEL',
+  'UNRECOGNIZED',
+] as const;
+
+export const INVOICE_CLASSIFICATION_CONFIDENCE = ['HIGH', 'MEDIUM', 'LOW'] as const;
+
+export type InvoiceDocumentType = (typeof INVOICE_DOCUMENT_TYPES)[number];
+export type InvoiceClassificationConfidence = (typeof INVOICE_CLASSIFICATION_CONFIDENCE)[number];
+
+export const invoiceDocumentClassificationSchema = z
+  .object({
+    documentType: z.enum(INVOICE_DOCUMENT_TYPES),
+    confidence: z.enum(INVOICE_CLASSIFICATION_CONFIDENCE),
+    reason: z.string().trim().min(1).max(500),
+    detectedIndicators: z.array(z.string().trim().min(1).max(120)).max(10),
+  })
+  .strict();
+
+export type InvoiceDocumentClassification = z.infer<typeof invoiceDocumentClassificationSchema>;
+
 export const geminiRawInvoiceResponseSchema = z
   .object({
+    documentClassification: invoiceDocumentClassificationSchema.optional(),
     invoiceHeader: invoiceHeaderRawSchema,
     lineItems: z.array(invoiceLineItemRawSchema).max(100),
     warnings: z.array(z.string().trim().min(1).max(500)).max(30),
@@ -152,6 +176,10 @@ export const compactInvoiceFlagSchema = z
 
 export const compactGeminiInvoiceResponseSchema = z
   .object({
+    documentType: z.enum(INVOICE_DOCUMENT_TYPES).optional(),
+    documentConfidence: z.enum(INVOICE_CLASSIFICATION_CONFIDENCE).optional(),
+    documentReason: z.string().trim().min(1).max(500).optional(),
+    documentIndicators: z.array(z.string().trim().min(1).max(120)).max(10).optional(),
     header: z
       .object({
         supplierName: z.string().trim().min(1).max(255).nullable(),
@@ -327,6 +355,16 @@ export function expandCompactInvoiceToRaw(
   const invoiceDateVal = parseCompactDate(h.invoiceDateRaw, h.invoiceDateNormalized);
 
   return {
+    ...(compact.documentType
+      ? {
+          documentClassification: {
+            documentType: compact.documentType,
+            confidence: compact.documentConfidence ?? 'MEDIUM',
+            reason: compact.documentReason ?? 'Document type classified during invoice extraction.',
+            detectedIndicators: compact.documentIndicators ?? [],
+          },
+        }
+      : {}),
     invoiceHeader: {
       supplierName: wrapField('header.supplierName', h.supplierName, h.supplierName ?? hEv, hIdx),
       supplierAddress: wrapField('header.supplierAddress', h.supplierAddress, h.supplierAddress ?? hEv, hIdx),
@@ -383,6 +421,10 @@ export function expandCompactInvoiceToRaw(
 export const GEMINI_INVOICE_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
   properties: {
+    documentType: { type: 'string', enum: [...INVOICE_DOCUMENT_TYPES] },
+    documentConfidence: { type: 'string', enum: [...INVOICE_CLASSIFICATION_CONFIDENCE] },
+    documentReason: { type: 'string' },
+    documentIndicators: { type: 'array', items: { type: 'string' } },
     header: {
       type: 'object',
       properties: {
@@ -508,7 +550,16 @@ export const GEMINI_INVOICE_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
       items: { type: 'string' },
     },
   },
-  required: ['header', 'lineItems', 'uncertainFields', 'warnings'],
+  required: [
+    'documentType',
+    'documentConfidence',
+    'documentReason',
+    'documentIndicators',
+    'header',
+    'lineItems',
+    'uncertainFields',
+    'warnings',
+  ],
 };
 
 /* -------------------------------------------------------------------------- */

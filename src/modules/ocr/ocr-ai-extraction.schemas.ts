@@ -67,6 +67,31 @@ export const AI_FIELD_STATUSES = [
   'CONFLICT',
 ] as const;
 
+export const PACKAGING_DOCUMENT_TYPES = [
+  'MEDICINE_PACKAGING',
+  'MEDICINE_LABEL',
+  'PURCHASE_INVOICE',
+  'UNRECOGNIZED',
+] as const;
+
+export const DOCUMENT_CLASSIFICATION_CONFIDENCE = ['HIGH', 'MEDIUM', 'LOW'] as const;
+
+export const PACKAGING_CONTAINER_TYPES = [
+  'BOTTLE',
+  'STRIP',
+  'BLISTER',
+  'VIAL',
+  'AMPOULE',
+  'TUBE',
+  'SACHET',
+  'CARTON',
+  'JAR',
+  'DROPPER',
+  'INHALER',
+  'SPRAY_BOTTLE',
+  'OTHER',
+] as const;
+
 export const AI_EXTRACTION_FIELD_NAMES = [
   'medicineName',
   'compositionText',
@@ -82,12 +107,30 @@ export const AI_EXTRACTION_FIELD_NAMES = [
   'marketer',
 ] as const;
 
+export const AI_EXTENDED_EXTRACTION_FIELD_NAMES = [
+  'genericName',
+  'containerType',
+  'routeOfAdministration',
+  'concentrationBasis',
+  'storageInstructions',
+  'scheduleWarning',
+  'prescriptionRequired',
+  'mfgLicenseNumber',
+  'dosageDirectionsPrinted',
+  'safetyCautionsPrinted',
+] as const;
+
+export type PackagingDocumentType = (typeof PACKAGING_DOCUMENT_TYPES)[number];
+export type DocumentClassificationConfidence = (typeof DOCUMENT_CLASSIFICATION_CONFIDENCE)[number];
+export type PackagingContainerType = (typeof PACKAGING_CONTAINER_TYPES)[number];
 export type AiMedicineForm = (typeof MEDICINE_FORMS)[number];
 export type AiMedicinePackUnit = (typeof MEDICINE_PACK_UNITS)[number];
 export type AiCompositionSaltUnit = (typeof COMPOSITION_SALT_UNITS)[number];
 export type AiFieldCertainty = (typeof AI_FIELD_CERTAINTIES)[number];
 export type AiFieldStatus = (typeof AI_FIELD_STATUSES)[number];
 export type AiExtractionFieldName = (typeof AI_EXTRACTION_FIELD_NAMES)[number];
+export type AiExtendedExtractionFieldName = (typeof AI_EXTENDED_EXTRACTION_FIELD_NAMES)[number];
+export type AiAnyExtractionFieldName = AiExtractionFieldName | AiExtendedExtractionFieldName;
 
 /* -------------------------------------------------------------------------- */
 /* HTTP Request Schema: POST /api/v1/ocr/extract-assisted                     */
@@ -244,12 +287,42 @@ export const aiConflictSchema = z
   })
   .strict();
 
+export const aiDocumentClassificationSchema = z
+  .object({
+    documentType: z.enum(PACKAGING_DOCUMENT_TYPES),
+    confidence: z.enum(DOCUMENT_CLASSIFICATION_CONFIDENCE),
+    reason: z.string().trim().min(1).max(500),
+    detectedIndicators: z.array(z.string().trim().min(1).max(120)).max(10),
+  })
+  .strict();
+
+export const aiContainerTypeValueSchema = z
+  .object({
+    container: z.enum(PACKAGING_CONTAINER_TYPES),
+    rawText: z.string().trim().min(1).max(120),
+  })
+  .strict();
+
+export const aiConcentrationBasisValueSchema = z
+  .object({
+    rawText: z.string().trim().min(1).max(160),
+    perAmount: z.number().finite().positive().max(100_000),
+    perUnit: compositionSaltUnitSchema,
+    rawPerUnit: z.string().trim().min(1).max(60),
+  })
+  .strict();
+
 export const geminiRawExtractionResponseSchema = z
   .object({
+    documentClassification: aiDocumentClassificationSchema.optional(),
     medicineName: createAiFieldSchema(z.string().trim().min(1).max(255)),
+    genericName: createAiFieldSchema(z.string().trim().min(1).max(300)).optional(),
     compositionText: createAiFieldSchema(z.string().trim().min(1).max(2000)),
     strength: createAiFieldSchema(aiStrengthValueSchema),
     dosageForm: createAiFieldSchema(aiDosageFormValueSchema),
+    containerType: createAiFieldSchema(aiContainerTypeValueSchema).optional(),
+    routeOfAdministration: createAiFieldSchema(z.string().trim().min(1).max(120)).optional(),
+    concentrationBasis: createAiFieldSchema(aiConcentrationBasisValueSchema).optional(),
     packQuantity: createAiFieldSchema(z.number().finite().positive().max(100_000)),
     packUnit: createAiFieldSchema(aiPackUnitValueSchema),
     batchNumber: createAiFieldSchema(z.string().trim().min(1).max(100)),
@@ -258,12 +331,21 @@ export const geminiRawExtractionResponseSchema = z
     mrp: createAiFieldSchema(aiMrpValueSchema),
     manufacturer: createAiFieldSchema(z.string().trim().min(1).max(255)),
     marketer: createAiFieldSchema(z.string().trim().min(1).max(255)),
+    storageInstructions: createAiFieldSchema(z.string().trim().min(1).max(1500)).optional(),
+    scheduleWarning: createAiFieldSchema(z.string().trim().min(1).max(200)).optional(),
+    prescriptionRequired: createAiFieldSchema(z.boolean()).optional(),
+    mfgLicenseNumber: createAiFieldSchema(z.string().trim().min(1).max(200)).optional(),
+    dosageDirectionsPrinted: createAiFieldSchema(z.string().trim().min(1).max(1000)).optional(),
+    safetyCautionsPrinted: createAiFieldSchema(z.string().trim().min(1).max(1000)).optional(),
     ingredients: z.array(aiIngredientItemSchema).max(20),
     ambiguities: z.array(aiAmbiguitySchema).max(20),
     conflicts: z.array(aiConflictSchema).max(20),
   })
   .strict();
 
+export type AiDocumentClassification = z.infer<typeof aiDocumentClassificationSchema>;
+export type AiContainerTypeValue = z.infer<typeof aiContainerTypeValueSchema>;
+export type AiConcentrationBasisValue = z.infer<typeof aiConcentrationBasisValueSchema>;
 export type GeminiRawExtractionResponse = z.infer<typeof geminiRawExtractionResponseSchema>;
 export type AiStrengthComponent = z.infer<typeof aiStrengthComponentSchema>;
 export type AiStrengthValue = z.infer<typeof aiStrengthValueSchema>;
@@ -286,191 +368,396 @@ export interface AiExtractedField<T> {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Gemini responseJsonSchema (Standard JSON Schema Matching Zod Contract 1:1) */
+/* Compact Gemini Wire Schema (Avoids Gemini FSM State-Limit 400 Errors)      */
+/* Validated strictly with Zod and expanded to GeminiRawExtractionResponse.   */
 /* -------------------------------------------------------------------------- */
 
-function makeNullableFieldJsonSchema(valueJsonSchema: Record<string, unknown>, description: string) {
+export const compactPackagingFieldMetaSchema = z
+  .object({
+    field: z.string().trim().min(1).max(60),
+    certainty: certaintySchema,
+    sourceImageIndex: z.number().int().min(0).max(MAX_ASSISTED_OCR_IMAGES - 1).nullable(),
+    supportingText: z.string().max(1000).nullable(),
+    ambiguityNote: z.string().max(500).nullable(),
+  })
+  .strict();
+
+export const compactGeminiPackagingResponseSchema = z
+  .object({
+    documentType: z.enum(PACKAGING_DOCUMENT_TYPES),
+    documentConfidence: z.enum(DOCUMENT_CLASSIFICATION_CONFIDENCE),
+    documentReason: z.string().trim().min(1).max(500),
+    documentIndicators: z.array(z.string().trim().min(1).max(120)).max(10),
+    medicineName: z.string().trim().min(1).max(255).nullable(),
+    genericName: z.string().trim().min(1).max(300).nullable(),
+    compositionText: z.string().trim().min(1).max(2000).nullable(),
+    strengthDisplayText: z.string().trim().min(1).max(300).nullable(),
+    dosageForm: medicineFormSchema.nullable(),
+    dosageFormRawText: z.string().trim().min(1).max(120).nullable(),
+    containerType: z.enum(PACKAGING_CONTAINER_TYPES).nullable(),
+    containerTypeRawText: z.string().trim().min(1).max(120).nullable(),
+    routeOfAdministration: z.string().trim().min(1).max(120).nullable(),
+    concentrationBasisRawText: z.string().trim().min(1).max(160).nullable(),
+    concentrationPerAmount: z.number().finite().positive().max(100_000).nullable(),
+    concentrationPerUnit: z.string().trim().min(1).max(60).nullable(),
+    packQuantity: z.number().finite().positive().max(100_000).nullable(),
+    packUnit: medicinePackUnitSchema.nullable(),
+    packUnitRawText: z.string().trim().min(1).max(60).nullable(),
+    batchNumber: z.string().trim().min(1).max(100).nullable(),
+    manufacturingDateRaw: z.string().trim().min(1).max(80).nullable(),
+    manufacturingDateNormalized: z.string().trim().min(7).max(10).nullable(),
+    expiryDateRaw: z.string().trim().min(1).max(80).nullable(),
+    expiryDateNormalized: z.string().trim().min(7).max(10).nullable(),
+    mrpAmount: z.number().finite().positive().max(1_000_000).nullable(),
+    mrpCurrency: z.enum(['INR']).nullable(),
+    mrpCurrencySymbol: z.string().trim().min(1).max(10).nullable(),
+    mrpPriceBasis: z.enum(['PER_PACK', 'PER_UNIT', 'UNKNOWN']).nullable(),
+    mrpPriceBasisText: z.string().trim().min(1).max(120).nullable(),
+    manufacturer: z.string().trim().min(1).max(255).nullable(),
+    marketer: z.string().trim().min(1).max(255).nullable(),
+    storageInstructions: z.string().trim().min(1).max(1500).nullable(),
+    scheduleWarning: z.string().trim().min(1).max(200).nullable(),
+    prescriptionRequired: z.boolean().nullable(),
+    mfgLicenseNumber: z.string().trim().min(1).max(200).nullable(),
+    dosageDirectionsPrinted: z.string().trim().min(1).max(1000).nullable(),
+    safetyCautionsPrinted: z.string().trim().min(1).max(1000).nullable(),
+    ingredients: z.array(aiIngredientItemSchema).max(20),
+    fieldMeta: z.array(compactPackagingFieldMetaSchema).max(30),
+    ambiguities: z.array(aiAmbiguitySchema).max(20),
+    conflicts: z.array(aiConflictSchema).max(20),
+  })
+  .strict();
+
+export type CompactGeminiPackagingResponse = z.infer<typeof compactGeminiPackagingResponseSchema>;
+
+function mapCompactUnitToSaltUnit(rawUnit: string | null | undefined): AiCompositionSaltUnit {
+  if (!rawUnit) return 'OTHER';
+  const cleaned = rawUnit.trim().toLowerCase().replace(/\.$/, '');
+  if (cleaned === 'mg') return 'MG';
+  if (cleaned === 'mcg' || cleaned === 'µg' || cleaned === 'μg' || cleaned === 'ug') return 'MCG';
+  if (cleaned === 'g' || cleaned === 'gm' || cleaned === 'gms' || cleaned === 'gram' || cleaned === 'grams') {
+    return 'G';
+  }
+  if (cleaned === 'ml') return 'ML';
+  if (cleaned === 'iu' || cleaned === 'i.u') return 'IU';
+  if (cleaned === '%' || cleaned.startsWith('%') || cleaned === 'percent') return 'PERCENT';
+  return 'OTHER';
+}
+
+function parseCompactPackagingDate(
+  rawText: string | null,
+  normalized: string | null,
+): AiDateValue | null {
+  if (!normalized && !rawText) return null;
+  const candidate = (normalized ?? rawText ?? '').trim();
+  const fullMatch = candidate.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (fullMatch) {
+    const y = Number(fullMatch[1]);
+    const m = Number(fullMatch[2]);
+    const d = Number(fullMatch[3]);
+    return {
+      year: y,
+      month: m,
+      day: d,
+      precision: 'FULL_DATE',
+      normalized: `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+      rawText: rawText ?? candidate,
+    };
+  }
+  const ymMatch = candidate.match(/^(\d{4})-(\d{1,2})$/);
+  if (ymMatch) {
+    const y = Number(ymMatch[1]);
+    const m = Number(ymMatch[2]);
+    return {
+      year: y,
+      month: m,
+      day: null,
+      precision: 'MONTH_YEAR',
+      normalized: `${y}-${String(m).padStart(2, '0')}`,
+      rawText: rawText ?? candidate,
+    };
+  }
+  const mySlash = candidate.match(/^(\d{1,2})[/-](\d{2,4})$/);
+  if (mySlash) {
+    const m = Number(mySlash[1]);
+    const yRaw = Number(mySlash[2]);
+    const y = yRaw < 100 ? 2000 + yRaw : yRaw;
+    return {
+      year: y,
+      month: m,
+      day: null,
+      precision: 'MONTH_YEAR',
+      normalized: `${y}-${String(m).padStart(2, '0')}`,
+      rawText: rawText ?? candidate,
+    };
+  }
+  return null;
+}
+
+/**
+ * Expands the flat compact Gemini wire response into the canonical per-field
+ * GeminiRawExtractionResponse contract while preserving exact evidence,
+ * certainty, concentration ratios, and document classification.
+ */
+export function expandCompactPackagingToRaw(
+  compact: CompactGeminiPackagingResponse,
+): GeminiRawExtractionResponse {
+  const metaMap = new Map(
+    compact.fieldMeta.map((m) => [m.field.trim().toLowerCase(), m]),
+  );
+
+  const wrap = <T>(
+    fieldName: string,
+    value: T | null,
+    defaultSupport: string | null,
+  ): AiExtractedField<T> => {
+    const meta = metaMap.get(fieldName.toLowerCase());
+    if (meta) {
+      return {
+        value: meta.certainty === 'UNREADABLE' || meta.certainty === 'NOT_VISIBLE' ? null : value,
+        supportingText: meta.supportingText ?? defaultSupport,
+        sourceImageIndex: meta.sourceImageIndex,
+        certainty: meta.certainty,
+        ambiguityNote: meta.ambiguityNote,
+      };
+    }
+    if (value === null) {
+      return {
+        value: null,
+        supportingText: null,
+        sourceImageIndex: null,
+        certainty: 'NOT_VISIBLE',
+        ambiguityNote: null,
+      };
+    }
+    return {
+      value,
+      supportingText: defaultSupport,
+      sourceImageIndex: 0,
+      certainty: 'CLEAR',
+      ambiguityNote: null,
+    };
+  };
+
+  const concentrationBasisVal: AiConcentrationBasisValue | null =
+    compact.concentrationBasisRawText &&
+    compact.concentrationPerAmount !== null &&
+    compact.concentrationPerUnit
+      ? {
+          rawText: compact.concentrationBasisRawText,
+          perAmount: compact.concentrationPerAmount,
+          perUnit: mapCompactUnitToSaltUnit(compact.concentrationPerUnit),
+          rawPerUnit: compact.concentrationPerUnit,
+        }
+      : null;
+
+  const strengthComponents: AiStrengthComponent[] = compact.ingredients
+    .filter((ing) => ing.amount !== null && ing.unit !== null)
+    .map((ing) => {
+      const unit = mapCompactUnitToSaltUnit(ing.unit);
+      const rawUnit = ing.unit!.trim();
+      const perAmount = ing.perAmount ?? concentrationBasisVal?.perAmount ?? null;
+      const rawPerUnit = ing.perUnit?.trim() ?? concentrationBasisVal?.rawPerUnit ?? null;
+      const perUnit = rawPerUnit ? mapCompactUnitToSaltUnit(rawPerUnit) : null;
+      const baseFormatted = ing.strengthText?.trim() || `${ing.amount} ${rawUnit}`;
+      const formatted =
+        perAmount !== null && rawPerUnit && !baseFormatted.includes('/')
+          ? `${baseFormatted}/${perAmount === 1 ? '' : `${perAmount} `}${rawPerUnit}`
+          : baseFormatted;
+      return {
+        amount: ing.amount!,
+        unit,
+        rawUnit,
+        perAmount,
+        perUnit,
+        rawPerUnit,
+        formatted,
+      };
+    });
+
+  const strengthDisplay =
+    compact.strengthDisplayText?.trim() ||
+    (strengthComponents.length > 0
+      ? strengthComponents.map((c) => c.formatted).join(' + ')
+      : null);
+
+  const strengthVal: AiStrengthValue | null = strengthDisplay
+    ? {
+        displayText: strengthDisplay,
+        components: strengthComponents,
+      }
+    : null;
+
+  const dosageFormVal: AiDosageFormValue | null = compact.dosageForm
+    ? {
+        form: compact.dosageForm,
+        rawText: compact.dosageFormRawText?.trim() || compact.dosageForm,
+      }
+    : null;
+
+  const containerVal: AiContainerTypeValue | null = compact.containerType
+    ? {
+        container: compact.containerType,
+        rawText: compact.containerTypeRawText?.trim() || compact.containerType,
+      }
+    : null;
+
+  const packUnitVal: AiPackUnitValue | null = compact.packUnit
+    ? {
+        unit: compact.packUnit,
+        rawUnit: compact.packUnitRawText?.trim() || compact.packUnit,
+      }
+    : null;
+
+  const mfgDateVal = parseCompactPackagingDate(
+    compact.manufacturingDateRaw,
+    compact.manufacturingDateNormalized,
+  );
+  const expDateVal = parseCompactPackagingDate(
+    compact.expiryDateRaw,
+    compact.expiryDateNormalized,
+  );
+
+  const mrpVal: AiMrpValue | null =
+    compact.mrpAmount !== null
+      ? {
+          amount: compact.mrpAmount,
+          currency: compact.mrpCurrency ?? 'INR',
+          currencySymbol: compact.mrpCurrencySymbol ?? '₹',
+          priceBasis: compact.mrpPriceBasis ?? 'UNKNOWN',
+          priceBasisText: compact.mrpPriceBasisText,
+          formatted: `${compact.mrpCurrencySymbol ?? '₹'} ${compact.mrpAmount.toFixed(2)}`,
+        }
+      : null;
+
   return {
-    type: 'object',
-    description,
-    additionalProperties: false,
-    properties: {
-      value: {
-        anyOf: [valueJsonSchema, { type: 'null' }],
-      },
-      supportingText: {
-        type: ['string', 'null'],
-        description: 'Exact verbatim visible packaging text supporting the extracted value, or null.',
-      },
-      sourceImageIndex: {
-        type: ['integer', 'null'],
-        minimum: 0,
-        maximum: MAX_ASSISTED_OCR_IMAGES - 1,
-        description: '0-based index of the source photograph where this text appears, or null.',
-      },
-      certainty: {
-        type: 'string',
-        enum: [...AI_FIELD_CERTAINTIES],
-        description: 'Categorical visibility certainty; never invent numeric percentages.',
-      },
-      ambiguityNote: {
-        type: ['string', 'null'],
-        description: 'Explanation of any uncertainty, blur, glare, or cross-photo conflict, or null.',
-      },
+    documentClassification: {
+      documentType: compact.documentType,
+      confidence: compact.documentConfidence,
+      reason: compact.documentReason,
+      detectedIndicators: compact.documentIndicators,
     },
-    required: ['value', 'supportingText', 'sourceImageIndex', 'certainty', 'ambiguityNote'],
+    medicineName: wrap('medicineName', compact.medicineName, compact.medicineName),
+    genericName: wrap('genericName', compact.genericName, compact.genericName),
+    compositionText: wrap('compositionText', compact.compositionText, compact.compositionText),
+    strength: wrap('strength', strengthVal, strengthDisplay),
+    dosageForm: wrap('dosageForm', dosageFormVal, dosageFormVal?.rawText ?? null),
+    containerType: wrap('containerType', containerVal, containerVal?.rawText ?? null),
+    routeOfAdministration: wrap(
+      'routeOfAdministration',
+      compact.routeOfAdministration,
+      compact.routeOfAdministration,
+    ),
+    concentrationBasis: wrap(
+      'concentrationBasis',
+      concentrationBasisVal,
+      concentrationBasisVal?.rawText ?? null,
+    ),
+    packQuantity: wrap(
+      'packQuantity',
+      compact.packQuantity,
+      compact.packQuantity !== null
+        ? `${compact.packQuantity}${compact.packUnitRawText ? ` ${compact.packUnitRawText}` : ''}`
+        : null,
+    ),
+    packUnit: wrap('packUnit', packUnitVal, packUnitVal?.rawUnit ?? null),
+    batchNumber: wrap('batchNumber', compact.batchNumber, compact.batchNumber),
+    manufacturingDate: wrap(
+      'manufacturingDate',
+      mfgDateVal,
+      compact.manufacturingDateRaw ?? mfgDateVal?.normalized ?? null,
+    ),
+    expiryDate: wrap(
+      'expiryDate',
+      expDateVal,
+      compact.expiryDateRaw ?? expDateVal?.normalized ?? null,
+    ),
+    mrp: wrap(
+      'mrp',
+      mrpVal,
+      mrpVal ? `M.R.P. ${mrpVal.formatted}${mrpVal.priceBasisText ? ` ${mrpVal.priceBasisText}` : ''}` : null,
+    ),
+    manufacturer: wrap('manufacturer', compact.manufacturer, compact.manufacturer),
+    marketer: wrap('marketer', compact.marketer, compact.marketer),
+    storageInstructions: wrap(
+      'storageInstructions',
+      compact.storageInstructions,
+      compact.storageInstructions,
+    ),
+    scheduleWarning: wrap('scheduleWarning', compact.scheduleWarning, compact.scheduleWarning),
+    prescriptionRequired: wrap(
+      'prescriptionRequired',
+      compact.prescriptionRequired,
+      compact.scheduleWarning ?? (compact.prescriptionRequired === true ? 'Rx' : null),
+    ),
+    mfgLicenseNumber: wrap('mfgLicenseNumber', compact.mfgLicenseNumber, compact.mfgLicenseNumber),
+    dosageDirectionsPrinted: wrap(
+      'dosageDirectionsPrinted',
+      compact.dosageDirectionsPrinted,
+      compact.dosageDirectionsPrinted,
+    ),
+    safetyCautionsPrinted: wrap(
+      'safetyCautionsPrinted',
+      compact.safetyCautionsPrinted,
+      compact.safetyCautionsPrinted,
+    ),
+    ingredients: compact.ingredients,
+    ambiguities: compact.ambiguities,
+    conflicts: compact.conflicts,
   };
 }
 
+/* -------------------------------------------------------------------------- */
+/* Gemini responseJsonSchema (Flat Compact Wire Schema — Zero FSM 400 Risk)   */
+/* -------------------------------------------------------------------------- */
+
 export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
-  additionalProperties: false,
   properties: {
-    medicineName: makeNullableFieldJsonSchema(
-      { type: 'string' },
-      'Visible brand or medicine name printed on the foreground package.',
-    ),
-    compositionText: makeNullableFieldJsonSchema(
-      { type: 'string' },
-      'Verbatim visible composition/active ingredients text preserving Eq. to and biological/probiotic units.',
-    ),
-    strength: makeNullableFieldJsonSchema(
-      {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          displayText: { type: 'string' },
-          components: {
-            type: 'array',
-            items: {
-              type: 'object',
-              additionalProperties: false,
-              properties: {
-                amount: { type: 'number' },
-                unit: { type: 'string', enum: [...COMPOSITION_SALT_UNITS] },
-                rawUnit: { type: 'string' },
-                perAmount: { type: ['number', 'null'] },
-                perUnit: { anyOf: [{ type: 'string', enum: [...COMPOSITION_SALT_UNITS] }, { type: 'null' }] },
-                rawPerUnit: { type: ['string', 'null'] },
-                formatted: { type: 'string' },
-              },
-              required: [
-                'amount',
-                'unit',
-                'rawUnit',
-                'perAmount',
-                'perUnit',
-                'rawPerUnit',
-                'formatted',
-              ],
-            },
-          },
-        },
-        required: ['displayText', 'components'],
-      },
-      'Drug strength expression and structured strength components (never pack size).',
-    ),
-    dosageForm: makeNullableFieldJsonSchema(
-      {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          form: { type: 'string', enum: [...MEDICINE_FORMS] },
-          rawText: { type: 'string' },
-        },
-        required: ['form', 'rawText'],
-      },
-      'Dosage form mapped to enum with verbatim rawText.',
-    ),
-    packQuantity: makeNullableFieldJsonSchema(
-      { type: 'number' },
-      'Numeric retail pack quantity (e.g., 10 in "10 Tablets" or 100 in "100 ml").',
-    ),
-    packUnit: makeNullableFieldJsonSchema(
-      {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          unit: { type: 'string', enum: [...MEDICINE_PACK_UNITS] },
-          rawUnit: { type: 'string' },
-        },
-        required: ['unit', 'rawUnit'],
-      },
-      'Pack unit mapped to enum with verbatim rawUnit.',
-    ),
-    batchNumber: makeNullableFieldJsonSchema(
-      { type: 'string' },
-      'Batch or lot number supported by visible batch label evidence.',
-    ),
-    manufacturingDate: makeNullableFieldJsonSchema(
-      {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          year: { type: 'integer' },
-          month: { type: 'integer' },
-          day: { type: ['integer', 'null'] },
-          precision: { type: 'string', enum: ['MONTH_YEAR', 'FULL_DATE'] },
-          normalized: { type: 'string' },
-          rawText: { type: 'string' },
-        },
-        required: ['year', 'month', 'day', 'precision', 'normalized', 'rawText'],
-      },
-      'Visible manufacturing date (MFG/MFD). Use day=null and precision=MONTH_YEAR if day is not printed.',
-    ),
-    expiryDate: makeNullableFieldJsonSchema(
-      {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          year: { type: 'integer' },
-          month: { type: 'integer' },
-          day: { type: ['integer', 'null'] },
-          precision: { type: 'string', enum: ['MONTH_YEAR', 'FULL_DATE'] },
-          normalized: { type: 'string' },
-          rawText: { type: 'string' },
-        },
-        required: ['year', 'month', 'day', 'precision', 'normalized', 'rawText'],
-      },
-      'Visible expiry date (EXP/Use Before). Never guess obscured digits or extrapolate from MFG.',
-    ),
-    mrp: makeNullableFieldJsonSchema(
-      {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          amount: { type: 'number' },
-          currency: { anyOf: [{ type: 'string', enum: ['INR'] }, { type: 'null' }] },
-          currencySymbol: { type: ['string', 'null'] },
-          priceBasis: { type: 'string', enum: ['PER_PACK', 'PER_UNIT', 'UNKNOWN'] },
-          priceBasisText: { type: ['string', 'null'] },
-          formatted: { type: 'string' },
-        },
-        required: [
-          'amount',
-          'currency',
-          'currencySymbol',
-          'priceBasis',
-          'priceBasisText',
-          'formatted',
-        ],
-      },
-      'Printed Maximum Retail Price (MRP) only; ignore PTR, PTS, discounts, and purchase rates.',
-    ),
-    manufacturer: makeNullableFieldJsonSchema(
-      { type: 'string' },
-      'Company explicitly identified as manufacturer (Mfd. by / Manufactured by).',
-    ),
-    marketer: makeNullableFieldJsonSchema(
-      { type: 'string' },
-      'Company separately identified as marketer (Marketed by).',
-    ),
+    documentType: { type: 'string', enum: [...PACKAGING_DOCUMENT_TYPES] },
+    documentConfidence: { type: 'string', enum: [...DOCUMENT_CLASSIFICATION_CONFIDENCE] },
+    documentReason: { type: 'string' },
+    documentIndicators: { type: 'array', items: { type: 'string' } },
+    medicineName: { type: ['string', 'null'] },
+    genericName: { type: ['string', 'null'] },
+    compositionText: { type: ['string', 'null'] },
+    strengthDisplayText: { type: ['string', 'null'] },
+    dosageForm: { type: ['string', 'null'], enum: [...MEDICINE_FORMS, null] },
+    dosageFormRawText: { type: ['string', 'null'] },
+    containerType: { type: ['string', 'null'], enum: [...PACKAGING_CONTAINER_TYPES, null] },
+    containerTypeRawText: { type: ['string', 'null'] },
+    routeOfAdministration: { type: ['string', 'null'] },
+    concentrationBasisRawText: { type: ['string', 'null'] },
+    concentrationPerAmount: { type: ['number', 'null'] },
+    concentrationPerUnit: { type: ['string', 'null'] },
+    packQuantity: { type: ['number', 'null'] },
+    packUnit: { type: ['string', 'null'], enum: [...MEDICINE_PACK_UNITS, null] },
+    packUnitRawText: { type: ['string', 'null'] },
+    batchNumber: { type: ['string', 'null'] },
+    manufacturingDateRaw: { type: ['string', 'null'] },
+    manufacturingDateNormalized: { type: ['string', 'null'] },
+    expiryDateRaw: { type: ['string', 'null'] },
+    expiryDateNormalized: { type: ['string', 'null'] },
+    mrpAmount: { type: ['number', 'null'] },
+    mrpCurrency: { type: ['string', 'null'], enum: ['INR', null] },
+    mrpCurrencySymbol: { type: ['string', 'null'] },
+    mrpPriceBasis: {
+      type: ['string', 'null'],
+      enum: ['PER_PACK', 'PER_UNIT', 'UNKNOWN', null],
+    },
+    mrpPriceBasisText: { type: ['string', 'null'] },
+    manufacturer: { type: ['string', 'null'] },
+    marketer: { type: ['string', 'null'] },
+    storageInstructions: { type: ['string', 'null'] },
+    scheduleWarning: { type: ['string', 'null'] },
+    prescriptionRequired: { type: ['boolean', 'null'] },
+    mfgLicenseNumber: { type: ['string', 'null'] },
+    dosageDirectionsPrinted: { type: ['string', 'null'] },
+    safetyCautionsPrinted: { type: ['string', 'null'] },
     ingredients: {
       type: 'array',
-      description: 'Individual active ingredients listed in visible composition preserving exact count and biological/probiotic units.',
       items: {
         type: 'object',
-        additionalProperties: false,
         properties: {
           rawText: { type: 'string' },
           name: { type: 'string' },
@@ -480,11 +767,7 @@ export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
           perAmount: { type: ['number', 'null'] },
           perUnit: { type: ['string', 'null'] },
           isEquivalentExpression: { type: 'boolean' },
-          sourceImageIndex: {
-            type: ['integer', 'null'],
-            minimum: 0,
-            maximum: MAX_ASSISTED_OCR_IMAGES - 1,
-          },
+          sourceImageIndex: { type: ['integer', 'null'] },
         },
         required: [
           'rawText',
@@ -499,11 +782,24 @@ export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
         ],
       },
     },
+    fieldMeta: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          field: { type: 'string' },
+          certainty: { type: 'string', enum: [...AI_FIELD_CERTAINTIES] },
+          sourceImageIndex: { type: ['integer', 'null'] },
+          supportingText: { type: ['string', 'null'] },
+          ambiguityNote: { type: ['string', 'null'] },
+        },
+        required: ['field', 'certainty', 'sourceImageIndex', 'supportingText', 'ambiguityNote'],
+      },
+    },
     ambiguities: {
       type: 'array',
       items: {
         type: 'object',
-        additionalProperties: false,
         properties: {
           field: { type: 'string', enum: [...AI_EXTRACTION_FIELD_NAMES] },
           reason: { type: 'string' },
@@ -516,7 +812,6 @@ export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
       type: 'array',
       items: {
         type: 'object',
-        additionalProperties: false,
         properties: {
           field: { type: 'string', enum: [...AI_EXTRACTION_FIELD_NAMES] },
           reason: { type: 'string' },
@@ -524,14 +819,9 @@ export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
             type: 'array',
             items: {
               type: 'object',
-              additionalProperties: false,
               properties: {
                 value: { type: 'string' },
-                sourceImageIndex: {
-                  type: ['integer', 'null'],
-                  minimum: 0,
-                  maximum: MAX_ASSISTED_OCR_IMAGES - 1,
-                },
+                sourceImageIndex: { type: ['integer', 'null'] },
                 supportingText: { type: ['string', 'null'] },
               },
               required: ['value', 'sourceImageIndex', 'supportingText'],
@@ -543,19 +833,45 @@ export const GEMINI_EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
     },
   },
   required: [
+    'documentType',
+    'documentConfidence',
+    'documentReason',
+    'documentIndicators',
     'medicineName',
+    'genericName',
     'compositionText',
-    'strength',
+    'strengthDisplayText',
     'dosageForm',
+    'dosageFormRawText',
+    'containerType',
+    'containerTypeRawText',
+    'routeOfAdministration',
+    'concentrationBasisRawText',
+    'concentrationPerAmount',
+    'concentrationPerUnit',
     'packQuantity',
     'packUnit',
+    'packUnitRawText',
     'batchNumber',
-    'manufacturingDate',
-    'expiryDate',
-    'mrp',
+    'manufacturingDateRaw',
+    'manufacturingDateNormalized',
+    'expiryDateRaw',
+    'expiryDateNormalized',
+    'mrpAmount',
+    'mrpCurrency',
+    'mrpCurrencySymbol',
+    'mrpPriceBasis',
+    'mrpPriceBasisText',
     'manufacturer',
     'marketer',
+    'storageInstructions',
+    'scheduleWarning',
+    'prescriptionRequired',
+    'mfgLicenseNumber',
+    'dosageDirectionsPrinted',
+    'safetyCautionsPrinted',
     'ingredients',
+    'fieldMeta',
     'ambiguities',
     'conflicts',
   ],

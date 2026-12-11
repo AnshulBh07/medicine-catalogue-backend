@@ -25,6 +25,7 @@ import {
 } from './purchase-invoice-prompt.js';
 import {
   validateInvoiceDeterministically,
+  type ValidatedInvoiceDocumentClassification,
   type ValidatedInvoiceExtraction,
 } from './purchase-invoice-validation.js';
 import {
@@ -51,6 +52,9 @@ export interface PurchaseInvoiceAiProvider {
   ) => Promise<GeminiGenerateContentResult>;
 }
 
+export const PURCHASE_INVOICE_PREPROCESS_MAX_DIMENSION = 1600;
+export const PURCHASE_INVOICE_PREPROCESS_JPEG_QUALITY = 88;
+
 export interface PurchaseInvoiceExtractionResponse {
   extractionMethod: 'AI_ASSISTED';
   provider: 'gemini';
@@ -59,6 +63,7 @@ export interface PurchaseInvoiceExtractionResponse {
   pagesProcessed: number;
   durationMs: number;
   attempts: number;
+  documentClassification: ValidatedInvoiceDocumentClassification;
   extraction: ValidatedInvoiceExtraction;
   catalogueMatch: InvoiceCatalogueMatchResult;
   privacyNotice: string;
@@ -234,8 +239,11 @@ export class PurchaseInvoiceService {
 
     const startedAt = Date.now();
 
-    // 1. Preprocess strictly in memory (zero disk, zero R2, zero DB writes)
-    const preprocessedImages = await preprocessAssistedOcrImages(input.images);
+    // 1. Preprocess strictly in memory at invoice-optimized resolution (zero disk, zero R2, zero DB writes)
+    const preprocessedImages = await preprocessAssistedOcrImages(input.images, {
+      maxDimension: PURCHASE_INVOICE_PREPROCESS_MAX_DIMENSION,
+      jpegQuality: PURCHASE_INVOICE_PREPROCESS_JPEG_QUALITY,
+    });
 
     // 2. Build multimodal prompt and parts
     const userPrompt = buildPurchaseInvoiceUserPrompt({
@@ -362,9 +370,16 @@ export class PurchaseInvoiceService {
     );
 
     // 7. Read-only matching against Distributor, Medicine, Batch, and duplicate invoice check
+    // Skip catalogue auto-matching if document classification flagged a non-invoice document
+    const skipMatchForNonInvoice =
+      validated.documentClassification.documentType !== 'PURCHASE_INVOICE';
     const catalogueMatch = await matchInvoiceAgainstCatalogue(
       validated,
-      this.matcherStore ? { store: this.matcherStore } : undefined,
+      skipMatchForNonInvoice
+        ? { skipCatalogueLookup: true }
+        : this.matcherStore
+          ? { store: this.matcherStore }
+          : undefined,
     );
 
     const totalDurationMs = Math.max(0, Date.now() - startedAt);
@@ -373,6 +388,8 @@ export class PurchaseInvoiceService {
       {
         event: 'purchase_invoice.ai_extraction.succeeded',
         model: providerResult.model,
+        documentType: validated.documentClassification.documentType,
+        documentConfidence: validated.documentClassification.confidence,
         pagesProcessed: preprocessedImages.length,
         lineItemCount: validated.lineItems.length,
         validationIssueCount: validated.validationIssues.length,
@@ -390,6 +407,7 @@ export class PurchaseInvoiceService {
       pagesProcessed: preprocessedImages.length,
       durationMs: totalDurationMs,
       attempts: providerResult.attempts,
+      documentClassification: validated.documentClassification,
       extraction: validated,
       catalogueMatch,
       privacyNotice: PURCHASE_INVOICE_PRIVACY_NOTICE,

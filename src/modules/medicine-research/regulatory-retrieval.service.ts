@@ -1,5 +1,10 @@
 import type { GroundingMetadata } from '@google/genai';
 import type { MedicineResearchRequestInput } from './medicine-research.schemas.js';
+import type {
+  CanonicalResearchIdentity,
+  CanonicalResearchRoute,
+} from './medicine-research-identity.js';
+import type { ResearchMatchScope } from './medicine-research-cache.service.js';
 
 export interface RetrievedRegulatoryDocument {
   id: string;
@@ -13,6 +18,7 @@ export interface RetrievedRegulatoryDocument {
   dosageForms: string[];
   routes: string[];
   productType: string | null;
+  isProductSpecificMatch?: boolean;
   sections: {
     indicationsAndUsage: string | null;
     dosageAndAdministration: string | null;
@@ -28,8 +34,11 @@ export interface RetrievedRegulatoryDocument {
 export interface RegulatoryRetrievalResult {
   queriesExecuted: string[];
   documents: RetrievedRegulatoryDocument[];
+  coveredSalts?: string[];
   uncoveredSalts: string[];
   retrievalNotes: string[];
+  matchScope?: ResearchMatchScope;
+  partialCombinationCoverage?: boolean;
 }
 
 export type FetchLike = (
@@ -51,6 +60,24 @@ const INN_TO_USAN_SEARCH_TERMS: Record<string, string> = {
   'potassium clavulanate': 'clavulanate',
   paracetamol: 'acetaminophen',
   salbutamol: 'albuterol',
+  'salbutamol sulphate': 'albuterol',
+  'salbutamol sulfate': 'albuterol',
+  levosalbutamol: 'levalbuterol',
+  guaiphenesin: 'guaifenesin',
+  guaifenesin: 'guaifenesin',
+  'terbutaline sulphate': 'terbutaline',
+  'terbutaline sulfate': 'terbutaline',
+  terbutaline: 'terbutaline',
+  'ambroxol hydrochloride': 'ambroxol',
+  ambroxol: 'ambroxol',
+  'cefpodoxime proxetil': 'cefpodoxime',
+  cefpodoxime: 'cefpodoxime',
+  ofloxacin: 'ofloxacin',
+  menthol: 'menthol',
+  'chlorpheniramine maleate': 'chlorpheniramine',
+  'phenylephrine hydrochloride': 'phenylephrine',
+  'dextromethorphan hydrobromide': 'dextromethorphan',
+  'bromhexine hydrochloride': 'bromhexine',
   frusemide: 'furosemide',
   lignocaine: 'lidocaine',
   adrenaline: 'epinephrine',
@@ -321,6 +348,195 @@ async function queryDailyMedFallback(
   return results;
 }
 
+function mapRouteToOpenFdaFilter(
+  route: CanonicalResearchRoute,
+  dosageForm: string | null | undefined,
+): string | null {
+  switch (route) {
+    case 'ORAL':
+      return 'ORAL';
+    case 'PARENTERAL':
+      return 'INTRAVENOUS';
+    case 'TOPICAL':
+      return 'TOPICAL';
+    case 'OPHTHALMIC':
+      return 'OPHTHALMIC';
+    case 'OTIC':
+      return 'AURICULAR';
+    case 'NASAL':
+      return 'NASAL';
+    case 'INHALATION':
+      return 'RESPIRATORY (INHALATION)';
+    default:
+      return mapDosageFormToOpenFda(dosageForm);
+  }
+}
+
+function classifyDocumentRoute(doc: RetrievedRegulatoryDocument): CanonicalResearchRoute[] {
+  const routes = new Set<CanonicalResearchRoute>();
+  const combined = [...doc.routes, ...doc.dosageForms, doc.title].join(' ').toUpperCase();
+
+  if (/\b(?:ORAL|ENTERAL)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('ORAL');
+  }
+  if (
+    /\b(?:INTRAVENOUS|INTRAMUSCULAR|SUBCUTANEOUS|PARENTERAL|INJECTION|INFUSION|INTRADERMAL|INTRATHECAL)\b/.test(
+      doc.routes.join(' ').toUpperCase(),
+    )
+  ) {
+    routes.add('PARENTERAL');
+  }
+  if (/\b(?:OPHTHALMIC)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('OPHTHALMIC');
+  }
+  if (/\b(?:OTIC|AURICULAR)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('OTIC');
+  }
+  if (/\b(?:NASAL|INTRANASAL)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('NASAL');
+  }
+  if (/\b(?:TOPICAL|CUTANEOUS|DERMAL|EXTERNAL)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('TOPICAL');
+  }
+  if (/\b(?:RESPIRATORY|INHALATION)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('INHALATION');
+  }
+  if (/\b(?:RECTAL)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('RECTAL');
+  }
+  if (/\b(?:VAGINAL)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('VAGINAL');
+  }
+  if (/\b(?:SUBLINGUAL|BUCCAL)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('SUBLINGUAL');
+  }
+  if (/\b(?:TRANSDERMAL)\b/.test(doc.routes.join(' ').toUpperCase())) {
+    routes.add('TRANSDERMAL');
+  }
+
+  // Fallback to dosageForm / title cues only when OpenFDA route array is empty
+  if (routes.size === 0) {
+    if (/\b(?:INJECTION|INJECTABLE|INFUSION|INTRAVENOUS|INTRAMUSCULAR|SUBCUTANEOUS)\b/.test(combined)) {
+      routes.add('PARENTERAL');
+    }
+    if (/\b(?:OPHTHALMIC|EYE\s+DROPS)\b/.test(combined)) {
+      routes.add('OPHTHALMIC');
+    }
+    if (/\b(?:OTIC|EAR\s+DROPS)\b/.test(combined)) {
+      routes.add('OTIC');
+    }
+    if (/\b(?:CREAM|OINTMENT|LOTION|TOPICAL|GEL)\b/.test(combined)) {
+      routes.add('TOPICAL');
+    }
+    if (/\b(?:TABLET|CAPSULE|SYRUP|SUSPENSION|ORAL\s+SOLUTION|ORAL\s+DROPS)\b/.test(combined)) {
+      routes.add('ORAL');
+    }
+    if (/\b(?:INHALER|AEROSOL|NEBULIZER)\b/.test(combined)) {
+      routes.add('INHALATION');
+    }
+  }
+
+  return Array.from(routes);
+}
+
+/**
+ * Verifies that a retrieved regulatory label is route-compatible with the requested formulation.
+ * Prevents cross-route contamination (e.g., oral suspension vs injection or ophthalmic drops vs oral tablet).
+ */
+export function isDocumentCompatibleWithFormulation(
+  doc: RetrievedRegulatoryDocument,
+  expectedRoute: CanonicalResearchRoute,
+  expectedDosageForm?: string | null,
+): boolean {
+  const docRoutes = classifyDocumentRoute(doc);
+
+  if (expectedRoute !== 'UNSPECIFIED' && docRoutes.length > 0) {
+    if (!docRoutes.includes(expectedRoute)) {
+      // Allow SUBLINGUAL <-> ORAL only if explicitly matching oral tablet/film, never PARENTERAL/OPHTHALMIC/TOPICAL
+      return false;
+    }
+  }
+
+  // Additional guard: if an injection was requested, reject strictly oral-form documents even if route was blank
+  if (expectedDosageForm === 'INJECTION') {
+    const formsText = doc.dosageForms.join(' ').toUpperCase();
+    if (formsText && !/\b(?:INJECTION|SOLUTION|POWDER|LYOPHILIZED|SUSPENSION|EMULSION|CONCENTRATE)\b/.test(formsText)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+export function isDocumentFormulationFamilyExact(
+  doc: RetrievedRegulatoryDocument,
+  expectedDosageForm?: string | null,
+): boolean {
+  if (!expectedDosageForm || expectedDosageForm === 'UNSPECIFIED' || expectedDosageForm === 'OTHER') {
+    return true;
+  }
+  const formsText = [...doc.dosageForms, doc.title].join(' ').toUpperCase();
+  if (!formsText.trim()) return true;
+
+  switch (expectedDosageForm) {
+    case 'TABLET':
+    case 'CAPSULE':
+      return /\b(?:TABLET|CAPSULE|CAPLET)\b/.test(formsText);
+    case 'SYRUP':
+    case 'SUSPENSION':
+    case 'LIQUID':
+    case 'DROPS':
+      return /\b(?:SYRUP|SUSPENSION|SOLUTION|ELIXIR|LIQUID|DROPS|FOR\s+SUSPENSION|ORAL\s+LIQUID)\b/.test(
+        formsText,
+      );
+    case 'INJECTION':
+      return /\b(?:INJECTION|INJECTABLE|INFUSION|IV|IM)\b/.test(formsText);
+    case 'CREAM':
+    case 'OINTMENT':
+    case 'GEL':
+    case 'LOTION':
+      return /\b(?:CREAM|OINTMENT|GEL|LOTION|TOPICAL)\b/.test(formsText);
+    case 'INHALER':
+      return /\b(?:INHAL|AEROSOL|SPRAY|NEBUL)\b/.test(formsText);
+    case 'POWDER':
+      return /\b(?:POWDER|GRANULES|SACHET|FOR\s+SUSPENSION|FOR\s+SOLUTION)\b/.test(formsText);
+    default:
+      return true;
+  }
+}
+
+export function isProductSpecificDocument(
+  doc: RetrievedRegulatoryDocument,
+  secondaryBrandName: string | null | undefined,
+  secondaryManufacturerName: string | null | undefined,
+): boolean {
+  if (!secondaryBrandName?.trim()) return false;
+  const normBrand = sanitizeQueryTerm(secondaryBrandName)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  if (normBrand.length < 3) return false;
+
+  const brandMatched = doc.matchedBrandNames.some((b) => {
+    const nb = b.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    return nb === normBrand || nb.includes(normBrand) || normBrand.includes(nb);
+  });
+  if (!brandMatched) return false;
+
+  if (!secondaryManufacturerName?.trim()) {
+    return true;
+  }
+  // If manufacturer is known, check if publisher/title aligns or if brand is an exact match
+  const mfgTokens = secondaryManufacturerName
+    .toLowerCase()
+    .replace(/\b(?:pvt|private|ltd|limited|india|pharma|pharmaceuticals?|life|sciences|labs?|healthcare)\b/g, ' ')
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 4);
+  if (mfgTokens.length === 0) return true;
+  const titleLower = doc.title.toLowerCase();
+  return mfgTokens.some((t) => titleLower.includes(t)) || doc.matchedBrandNames.some((b) => b.toLowerCase().trim() === normBrand);
+}
+
 export class RegulatoryRetrievalService {
   private readonly fetchImpl: FetchLike;
 
@@ -330,97 +546,180 @@ export class RegulatoryRetrievalService {
 
   public async retrieveAuthoritativeMonographs(
     input: MedicineResearchRequestInput,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; identity?: CanonicalResearchIdentity },
   ): Promise<RegulatoryRetrievalResult> {
     const queriesExecuted: string[] = [];
     const retrievalNotes: string[] = [];
     const uncoveredSalts: string[] = [];
+    const coveredSalts: string[] = [];
 
-    const allSalts = (input.salts ?? [])
-      .map((s) => s.name.trim())
-      .filter((name) => name.length > 0);
+    const expectedRoute: CanonicalResearchRoute =
+      options?.identity?.route ??
+      (input.dosageForm === 'INJECTION'
+        ? 'PARENTERAL'
+        : input.dosageForm === 'TABLET' ||
+            input.dosageForm === 'CAPSULE' ||
+            input.dosageForm === 'SYRUP' ||
+            input.dosageForm === 'SUSPENSION' ||
+            input.dosageForm === 'LIQUID'
+          ? 'ORAL'
+          : input.dosageForm === 'CREAM' ||
+              input.dosageForm === 'OINTMENT' ||
+              input.dosageForm === 'GEL' ||
+              input.dosageForm === 'LOTION'
+            ? 'TOPICAL'
+            : input.dosageForm === 'INHALER'
+              ? 'INHALATION'
+              : 'UNSPECIFIED');
+    const expectedDosageForm = options?.identity?.dosageForm ?? input.dosageForm ?? 'UNSPECIFIED';
+
+    // Prefer canonical salt names from identity when available (handles Eq. to / verified spellings)
+    const allSalts =
+      options?.identity && options.identity.salts.length > 0
+        ? options.identity.salts.map((s) => s.canonicalName)
+        : (input.salts ?? []).map((s) => s.name.trim()).filter((name) => name.length > 0);
     const coreSalts = allSalts.filter((s) => !isProbioticOrAdjunct(s));
     const adjunctSalts = allSalts.filter((s) => isProbioticOrAdjunct(s));
-    const formFilter = mapDosageFormToOpenFda(input.dosageForm);
+    const routeFilter = mapRouteToOpenFdaFilter(expectedRoute, input.dosageForm);
+    const secondaryBrand = options?.identity?.secondaryBrandName ?? input.brandName?.trim() ?? null;
+    const secondaryMfg =
+      options?.identity?.secondaryManufacturerName ?? input.manufacturerName?.trim() ?? null;
+    const cleanedBrand = secondaryBrand ? sanitizeQueryTerm(secondaryBrand) : '';
 
-    const candidateQueries: Array<{ label: string; expr: string; coversAdjuncts: boolean }> = [];
+    const candidateQueries: Array<{
+      label: string;
+      expr: string;
+      coversAdjuncts: boolean;
+      isBrandQuery?: boolean;
+    }> = [];
 
+    // 1. Primary identity: Canonical active salt combination + route/formulation
     if (allSalts.length > 0) {
-      const allTerms = allSalts.map(mapSaltToSearchTerm).filter((t) => t.length >= 2);
+      const allTerms = Array.from(
+        new Set(allSalts.map(mapSaltToSearchTerm).filter((t) => t.length >= 2)),
+      );
       if (allTerms.length > 0) {
         const subExpr = allTerms.map((t) => `openfda.substance_name:"${t}"`).join('+AND+');
-        if (formFilter) {
+        if (routeFilter) {
           candidateQueries.push({
-            label: `OpenFDA substance+form: ${allTerms.join(' + ')} (${formFilter})`,
-            expr: `${subExpr}+AND+openfda.route:"${formFilter === 'TABLET' || formFilter === 'CAPSULE' ? 'ORAL' : formFilter}"`,
+            label: `OpenFDA canonical composition+route: ${allTerms.join(' + ')} (${routeFilter})`,
+            expr: `${subExpr}+AND+openfda.route:"${routeFilter}"`,
             coversAdjuncts: true,
           });
         }
         candidateQueries.push({
-          label: `OpenFDA substance: ${allTerms.join(' + ')}`,
+          label: `OpenFDA canonical composition: ${allTerms.join(' + ')}`,
           expr: subExpr,
           coversAdjuncts: true,
         });
       }
     }
 
+    // 2. Core active combination excluding probiotic/adjunct salts (e.g., Amoxicillin + Clavulanate without LAB)
     if (coreSalts.length > 0 && adjunctSalts.length > 0) {
-      const coreTerms = coreSalts.map(mapSaltToSearchTerm).filter((t) => t.length >= 2);
+      const coreTerms = Array.from(
+        new Set(coreSalts.map(mapSaltToSearchTerm).filter((t) => t.length >= 2)),
+      );
       if (coreTerms.length > 0) {
         const coreExpr = coreTerms.map((t) => `openfda.substance_name:"${t}"`).join('+AND+');
-        const strengthHint = input.dosageForm === 'TABLET' ? '+AND+dosage_and_administration:"tablet"' : '';
+        if (routeFilter) {
+          candidateQueries.push({
+            label: `OpenFDA core active composition+route: ${coreTerms.join(' + ')} (${routeFilter})`,
+            expr: `${coreExpr}+AND+openfda.route:"${routeFilter}"`,
+            coversAdjuncts: false,
+          });
+        }
+        const formHint =
+          input.dosageForm === 'TABLET' ? '+AND+dosage_and_administration:"tablet"' : '';
         candidateQueries.push({
           label: `OpenFDA core active composition: ${coreTerms.join(' + ')}`,
-          expr: `${coreExpr}${strengthHint}`,
+          expr: `${coreExpr}${formHint}`,
           coversAdjuncts: false,
         });
-        candidateQueries.push({
-          label: `OpenFDA core active composition (broad): ${coreTerms.join(' + ')}`,
-          expr: coreExpr,
-          coversAdjuncts: false,
-        });
+        if (formHint) {
+          candidateQueries.push({
+            label: `OpenFDA core active composition (broad): ${coreTerms.join(' + ')}`,
+            expr: coreExpr,
+            coversAdjuncts: false,
+          });
+        }
       }
     }
 
-    // Also try brand/generic name search when salts weren't provided or yielded no direct match
-    const cleanedBrand = sanitizeQueryTerm(input.brandName);
+    // 3. Secondary signal: Brand / generic name lookup (preferred if product-specific match exists,
+    // or fallback when salts were not provided)
     if (cleanedBrand.length >= 3) {
       candidateQueries.push({
         label: `OpenFDA brand name: ${cleanedBrand}`,
         expr: `openfda.brand_name:"${cleanedBrand}"`,
         coversAdjuncts: true,
+        isBrandQuery: true,
       });
-      candidateQueries.push({
-        label: `OpenFDA generic name: ${cleanedBrand}`,
-        expr: `openfda.generic_name:"${cleanedBrand}"`,
-        coversAdjuncts: true,
-      });
-    }
-
-    let rawRecords: OpenFdaLabelRecord[] = [];
-    let matchedCoveredAdjuncts = true;
-
-    for (const q of candidateQueries) {
-      queriesExecuted.push(q.label);
-      const records = await queryOpenFda(this.fetchImpl, q.expr, options?.signal);
-      if (records.length > 0) {
-        rawRecords = records;
-        matchedCoveredAdjuncts = q.coversAdjuncts;
-        break;
+      if (allSalts.length === 0) {
+        candidateQueries.push({
+          label: `OpenFDA generic name: ${cleanedBrand}`,
+          expr: `openfda.generic_name:"${cleanedBrand}"`,
+          coversAdjuncts: true,
+        });
       }
     }
 
     const documents: RetrievedRegulatoryDocument[] = [];
     const seenUrls = new Set<string>();
-    for (const rec of rawRecords) {
-      const doc = mapOpenFdaRecordToDocument(rec, documents.length);
-      if (doc && !seenUrls.has(doc.url)) {
-        seenUrls.add(doc.url);
-        documents.push(doc);
+    let matchedCoveredAdjuncts = true;
+    let partialCombinationCoverage = false;
+    let rejectedIncompatibleCount = 0;
+
+    for (const q of candidateQueries) {
+      queriesExecuted.push(q.label);
+      const records = await queryOpenFda(this.fetchImpl, q.expr, options?.signal);
+      if (records.length === 0) continue;
+
+      const compatibleDocs: RetrievedRegulatoryDocument[] = [];
+      for (const rec of records) {
+        const mapped = mapOpenFdaRecordToDocument(rec, compatibleDocs.length);
+        if (!mapped) continue;
+        if (!isDocumentCompatibleWithFormulation(mapped, expectedRoute, expectedDosageForm)) {
+          rejectedIncompatibleCount += 1;
+          continue;
+        }
+        mapped.isProductSpecificMatch = isProductSpecificDocument(
+          mapped,
+          secondaryBrand,
+          secondaryMfg,
+        );
+        compatibleDocs.push(mapped);
+      }
+
+      if (compatibleDocs.length > 0) {
+        // Prefer product-specific labels and exact dosage-form family matches first
+        compatibleDocs.sort((a, b) => {
+          const psDiff = Number(Boolean(b.isProductSpecificMatch)) - Number(Boolean(a.isProductSpecificMatch));
+          if (psDiff !== 0) return psDiff;
+          const exactDiff =
+            Number(isDocumentFormulationFamilyExact(b, expectedDosageForm)) -
+            Number(isDocumentFormulationFamilyExact(a, expectedDosageForm));
+          return exactDiff;
+        });
+
+        for (const doc of compatibleDocs) {
+          if (!seenUrls.has(doc.url)) {
+            seenUrls.add(doc.url);
+            doc.id = `reg-${documents.length + 1}`;
+            documents.push(doc);
+          }
+        }
+        matchedCoveredAdjuncts = q.coversAdjuncts;
+        if (q.coversAdjuncts) {
+          coveredSalts.push(...allSalts);
+        } else {
+          coveredSalts.push(...coreSalts);
+        }
+        break;
       }
     }
 
-    // Fallback to NIH DailyMed SPL search if OpenFDA returned 0 records
+    // 4. Fallback to NIH DailyMed SPL search for the combined active composition if OpenFDA had 0 compatible docs
     if (documents.length === 0) {
       const fallbackTerm =
         coreSalts.length > 0
@@ -430,35 +729,126 @@ export class RegulatoryRetrievalService {
         queriesExecuted.push(`DailyMed SPL search: ${fallbackTerm}`);
         const dmDocs = await queryDailyMedFallback(this.fetchImpl, fallbackTerm, options?.signal);
         for (const d of dmDocs) {
+          if (!isDocumentCompatibleWithFormulation(d, expectedRoute, expectedDosageForm)) {
+            rejectedIncompatibleCount += 1;
+            continue;
+          }
+          d.isProductSpecificMatch = isProductSpecificDocument(d, secondaryBrand, secondaryMfg);
           if (!seenUrls.has(d.url)) {
             seenUrls.add(d.url);
+            d.id = `reg-${documents.length + 1}`;
             documents.push(d);
           }
         }
-        if (adjunctSalts.length > 0) {
-          matchedCoveredAdjuncts = false;
+        if (documents.length > 0) {
+          if (adjunctSalts.length > 0) {
+            matchedCoveredAdjuncts = false;
+            coveredSalts.push(...coreSalts);
+          } else {
+            coveredSalts.push(...allSalts);
+          }
         }
       }
     }
 
-    if (!matchedCoveredAdjuncts && adjunctSalts.length > 0 && documents.length > 0) {
+    // 5. Multi-ingredient combination fallback: when no single FDA/DailyMed label combines
+    // all active ingredients (common for Indian FDCs like Cefpodoxime+Ofloxacin or Ambroxol+Terbutaline+Guaifenesin+Menthol),
+    // retrieve route-compatible individual active ingredient monographs transparently and flag partialCombinationCoverage=true.
+    if (documents.length === 0 && coreSalts.length > 1) {
+      for (const salt of coreSalts) {
+        if (documents.length >= 4) break;
+        const term = mapSaltToSearchTerm(salt);
+        if (term.length < 2) {
+          uncoveredSalts.push(salt);
+          continue;
+        }
+        const singleExpr = routeFilter
+          ? `openfda.substance_name:"${term}"+AND+openfda.route:"${routeFilter}"`
+          : `openfda.substance_name:"${term}"`;
+        queriesExecuted.push(
+          `OpenFDA individual active monograph: ${term}${routeFilter ? ` (${routeFilter})` : ''}`,
+        );
+        const records = await queryOpenFda(this.fetchImpl, singleExpr, options?.signal);
+        let foundForSalt = false;
+        for (const rec of records) {
+          const mapped = mapOpenFdaRecordToDocument(rec, documents.length);
+          if (!mapped) continue;
+          if (!isDocumentCompatibleWithFormulation(mapped, expectedRoute, expectedDosageForm)) {
+            rejectedIncompatibleCount += 1;
+            continue;
+          }
+          mapped.isProductSpecificMatch = false;
+          if (!seenUrls.has(mapped.url)) {
+            seenUrls.add(mapped.url);
+            mapped.id = `reg-${documents.length + 1}`;
+            documents.push(mapped);
+            coveredSalts.push(salt);
+            foundForSalt = true;
+            break;
+          }
+        }
+        if (!foundForSalt) {
+          uncoveredSalts.push(salt);
+        }
+      }
+
+      if (documents.length > 0) {
+        partialCombinationCoverage = true;
+        if (adjunctSalts.length > 0) {
+          uncoveredSalts.push(...adjunctSalts);
+        }
+        retrievalNotes.push(
+          `No single combined FDA/DailyMed monograph exists for this multi-ingredient combination. Retrieved individual route-compatible active ingredient monographs for: ${coveredSalts.join(', ')}.${uncoveredSalts.length > 0 ? ` No authoritative monograph was found for: ${uncoveredSalts.join(', ')}.` : ''} Combination dosage MUST NOT be synthesized from separate monographs — set dosageInformation to null and mark formulationMatchStatus="COMPOSITION_ONLY_MATCH".`,
+        );
+      }
+    }
+
+    if (!partialCombinationCoverage && !matchedCoveredAdjuncts && adjunctSalts.length > 0 && documents.length > 0) {
       uncoveredSalts.push(...adjunctSalts);
       retrievalNotes.push(
         `Retrieved FDA/DailyMed official labeling covers the core active composition (${coreSalts.join(' + ')}) and does not include the adjunct/probiotic component (${adjunctSalts.join(', ')}). Review as COMPOSITION_ONLY_MATCH.`,
       );
     }
 
+    // Check dosage-form family compatibility (e.g. liquid syrup vs solid tablet oral label)
+    if (
+      documents.length > 0 &&
+      expectedDosageForm !== 'UNSPECIFIED' &&
+      !documents.some((d) => isDocumentFormulationFamilyExact(d, expectedDosageForm))
+    ) {
+      partialCombinationCoverage = true;
+      retrievalNotes.push(
+        `Retrieved oral/route-compatible regulatory monograph(s) do not exactly match the requested dosage form (${expectedDosageForm}). Do NOT apply dosing instructions from an incompatible dosage form; set dosageInformation to null and mark formulationMatchStatus="COMPOSITION_ONLY_MATCH".`,
+      );
+    }
+
+    if (rejectedIncompatibleCount > 0) {
+      retrievalNotes.push(
+        `Excluded ${rejectedIncompatibleCount} regulatory label(s) with an incompatible route or formulation (requested route: ${expectedRoute}, dosage form: ${expectedDosageForm}).`,
+      );
+    }
+
+    const matchScope: ResearchMatchScope =
+      !partialCombinationCoverage &&
+      matchedCoveredAdjuncts &&
+      documents.some((d) => d.isProductSpecificMatch)
+        ? 'PRODUCT_SPECIFIC'
+        : 'INGREDIENT_LEVEL';
+
     if (documents.length === 0) {
       retrievalNotes.push(
-        'No authoritative FDA or NIH DailyMed prescribing monograph was found for this medicine identity.',
+        `No authoritative FDA or NIH DailyMed prescribing monograph matching route=${expectedRoute} / form=${expectedDosageForm} was found for this canonical medicine identity.`,
       );
     }
 
     return {
       queriesExecuted,
       documents,
+      coveredSalts,
       uncoveredSalts,
       retrievalNotes,
+      matchScope,
+      partialCombinationCoverage,
     };
   }
 }

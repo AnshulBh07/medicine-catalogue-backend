@@ -6,6 +6,8 @@ import type {
   ResearchFieldStatus,
   ResearchSourceCategory,
 } from './medicine-research.schemas.js';
+import type { CanonicalResearchIdentity } from './medicine-research-identity.js';
+import type { ResearchMatchScope } from './medicine-research-cache.service.js';
 
 export type SourceAuthorityTier =
   | 'REGULATORY'
@@ -48,6 +50,10 @@ export interface ValidatedMedicineResearchResult {
   retrievedAt: string;
   groundedWithWebSearch: boolean;
   searchQueries: string[];
+  researchScope: ResearchMatchScope;
+  canonicalIdentitySummary: string;
+  partialCombinationCoverage: boolean;
+  missingFields: string[];
   identityVerification: GeminiRawMedicineResearch['identityVerification'];
   sources: GroundedSourceCitation[];
   authoritativeSourceCount: number;
@@ -339,6 +345,12 @@ export function validateAndGroundMedicineResearch(
   request: MedicineResearchRequestInput,
   groundingMetadata: GroundingMetadata | undefined,
   retrievedAt: string = new Date().toISOString(),
+  options?: {
+    identity?: CanonicalResearchIdentity;
+    researchScope?: ResearchMatchScope;
+    partialCombinationCoverage?: boolean;
+    uncoveredSalts?: string[];
+  },
 ): ValidatedMedicineResearchResult {
   const { citations, searchQueries } = extractGroundedCitations(
     groundingMetadata,
@@ -349,6 +361,20 @@ export function validateAndGroundMedicineResearch(
   const authoritativeSourceCount = citations.filter((c) => c.isAuthoritative).length;
   const unverifiedSourceCount = citations.length - authoritativeSourceCount;
   const safetyWarnings: string[] = [];
+  const partialCombinationCoverage = Boolean(options?.partialCombinationCoverage);
+  const inferredScope: ResearchMatchScope =
+    options?.researchScope ??
+    (raw.identityVerification.formulationMatchStatus === 'EXACT_MATCH' &&
+    !partialCombinationCoverage
+      ? 'PRODUCT_SPECIFIC'
+      : 'INGREDIENT_LEVEL');
+  const canonicalIdentitySummary =
+    options?.identity?.canonicalIdentitySummary ??
+    (request.salts && request.salts.length > 0
+      ? request.salts
+          .map((s) => (s.amount && s.unit ? `${s.name} ${s.amount} ${s.unit}` : s.name))
+          .join(' + ')
+      : request.brandName?.trim() || 'Unknown Medicine');
 
   if (!groundedWithWebSearch) {
     safetyWarnings.push(
@@ -367,6 +393,18 @@ export function validateAndGroundMedicineResearch(
   } else if (raw.identityVerification.formulationMatchStatus === 'COMPOSITION_ONLY_MATCH') {
     safetyWarnings.push(
       'Information was sourced from authoritative references matching the active composition & dosage form rather than a brand-specific manufacturer leaflet. Verify before accepting.',
+    );
+  }
+
+  if (partialCombinationCoverage) {
+    safetyWarnings.push(
+      'Retrieved regulatory monographs only partially cover this exact combination or dosage form; reference dosage has been withheld rather than synthesized from separate labels.',
+    );
+  }
+
+  if (options?.uncoveredSalts && options.uncoveredSalts.length > 0) {
+    safetyWarnings.push(
+      `The following ingredient(s) were not covered by the retrieved regulatory monograph(s): ${options.uncoveredSalts.join(', ')}.`,
     );
   }
 
@@ -448,8 +486,20 @@ export function validateAndGroundMedicineResearch(
     }
 
     if (fieldName === 'dosageInformation') {
+      if (partialCombinationCoverage) {
+        return {
+          value: null,
+          status: 'UNAVAILABLE',
+          sourceCategory: rawField.sourceCategory,
+          citations: fieldCitations,
+          hasAuthoritativeSource: hasAuthoritative,
+          conflictNote: rawField.conflictNote,
+          safetyNote:
+            'Reference dosage withheld because retrieved regulatory monographs do not match the exact full combination or dosage form. Consult official product labeling and the prescribing clinician.',
+        };
+      }
       const conservativeReminder =
-        'General reference information only — verify against manufacturer prescribing information. Never use as a patient-specific prescription.';
+        'General reference information only — actual prescribing must follow the clinician\'s direction and applicable product labeling. Never use as a patient-specific prescription.';
       nextSafetyNote = nextSafetyNote
         ? `${nextSafetyNote} ${conservativeReminder}`
         : conservativeReminder;
@@ -480,6 +530,10 @@ export function validateAndGroundMedicineResearch(
     storageInstructions: validateField('storageInstructions', raw.fields.storageInstructions),
     prescriptionStatus: validateField('prescriptionStatus', raw.fields.prescriptionStatus),
   };
+
+  const missingFields = (Object.entries(fields) as Array<[string, ValidatedResearchField<unknown>]>)
+    .filter(([, f]) => f.value === null || f.status === 'UNAVAILABLE' || f.status === 'NOT_FOUND')
+    .map(([key]) => key);
 
   // Build proposed values mapped to existing MedicineForm fields (never applied automatically!)
   const directionsParts: string[] = [];
@@ -526,6 +580,10 @@ export function validateAndGroundMedicineResearch(
     retrievedAt,
     groundedWithWebSearch,
     searchQueries,
+    researchScope: inferredScope,
+    canonicalIdentitySummary,
+    partialCombinationCoverage,
+    missingFields,
     identityVerification: raw.identityVerification,
     sources: citations,
     authoritativeSourceCount,

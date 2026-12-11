@@ -6,5 +6,6 @@ coverage/
 !.env.example
 *.log
 logs/
+.cache/
 .DS_Store
 Thumbs.db

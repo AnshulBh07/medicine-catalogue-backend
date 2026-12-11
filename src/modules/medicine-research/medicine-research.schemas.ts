@@ -27,22 +27,41 @@ export type ResearchSourceCategory = (typeof RESEARCH_SOURCE_CATEGORIES)[number]
 
 export const medicineResearchSaltInputSchema = z
   .object({
+    saltId: z.string().trim().min(1).max(100).nullable().optional(),
     name: z.string().trim().min(1).max(200),
     amount: z.number().finite().positive().max(1_000_000).nullable().optional(),
     unit: z.string().trim().min(1).max(60).nullable().optional(),
+    perAmount: z.number().finite().positive().max(1_000_000).nullable().optional(),
+    perUnit: z.string().trim().min(1).max(60).nullable().optional(),
   })
   .strict();
 
 export const medicineResearchRequestSchema = z
   .object({
-    brandName: z.string().trim().min(1, 'Brand or medicine name is required').max(255),
+    brandName: z.string().trim().max(255).nullable().optional(),
     manufacturerName: z.string().trim().max(255).nullable().optional(),
     dosageForm: z.enum(MEDICINE_FORMS).nullable().optional(),
+    routeOfAdministration: z.string().trim().max(100).nullable().optional(),
+    concentrationBasis: z.string().trim().max(100).nullable().optional(),
     packSizeText: z.string().trim().max(100).nullable().optional(),
     strengthText: z.string().trim().max(200).nullable().optional(),
     salts: z.array(medicineResearchSaltInputSchema).max(20).optional(),
+    bypassCache: z.boolean().optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    const hasBrand = Boolean(data.brandName && data.brandName.trim().length > 0);
+    const hasSalts = Boolean(
+      data.salts && data.salts.some((s) => s.name && s.name.trim().length > 0),
+    );
+    if (!hasBrand && !hasSalts) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['salts'],
+        message: 'Provide active composition salts or a medicine brand name to run research.',
+      });
+    }
+  });
 
 export type MedicineResearchRequestInput = z.infer<typeof medicineResearchRequestSchema>;
 

@@ -119,6 +119,29 @@ export const getLatestBatchForMedicine = async (
   });
 };
 
+/**
+ * Returns the most recently updated/created batch that actually carries CommercialDetails.
+ * Prevents a newer batch without commercial pricing from hiding existing commercial details
+ * recorded via purchase invoices or batch updates.
+ */
+export const getLatestBatchWithCommercialDetailsForMedicine = async (
+  medicineId: string,
+  db: Prisma.TransactionClient | typeof prisma = prisma,
+) => {
+  const withCommercial = await db.batch.findFirst({
+    where: {
+      medicineId,
+      commercialDetails: { isNot: null },
+    },
+    orderBy: [{ commercialDetails: { updatedAt: 'desc' } }, { createdAt: 'desc' }, { id: 'desc' }],
+    include: batchInclude,
+  });
+  if (withCommercial) {
+    return withCommercial;
+  }
+  return getLatestBatchForMedicine(medicineId, db);
+};
+
 export const listBatches = async (
   input: ListBatchesInput,
   isAdmin = false,
