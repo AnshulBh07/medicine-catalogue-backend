@@ -31,10 +31,10 @@ import {
   type ValidatedMedicineResearchResult,
 } from './medicine-research-validation.js';
 import {
-  compactGeminiMedicineResearchSchema,
   expandCompactResearchToRaw,
   GEMINI_MEDICINE_RESEARCH_JSON_SCHEMA,
   geminiRawMedicineResearchSchema,
+  parseCompactGeminiResearchResilient,
   type GeminiRawMedicineResearch,
   type MedicineResearchRequestInput,
 } from './medicine-research.schemas.js';
@@ -173,6 +173,7 @@ function evaluateCacheability(
 
   const isPartial =
     validated.partialCombinationCoverage ||
+    validated.fields.dosageInformation.value === null ||
     validated.missingFields.length > 3 ||
     validated.identityVerification.formulationMatchStatus === 'UNCERTAIN';
 
@@ -339,6 +340,8 @@ export class MedicineResearchService {
             researchScope: 'INGREDIENT_LEVEL',
             partialCombinationCoverage: false,
             uncoveredSalts: retrieval.uncoveredSalts,
+            searchedProviders: retrieval.searchedProviders,
+            retrievalHadProviderErrors: (retrieval.providerErrors ?? 0) > 0,
           },
         );
         const durationMs = Math.max(0, this.now() - startedAt);
@@ -349,6 +352,8 @@ export class MedicineResearchService {
             model: this.provider.getModel(),
             durationMs,
             queriesExecuted: retrieval.queriesExecuted.length,
+            providerErrors: retrieval.providerErrors ?? 0,
+            searchedProviders: retrieval.searchedProviders ?? [],
           },
           'Medicine research returned UNAVAILABLE because 0 authoritative regulatory sources were retrieved',
         );
@@ -452,8 +457,18 @@ export class MedicineResearchService {
     const fallbackUrls = retrieval?.documents.map((d) => d.url) ?? [];
 
     let rawResearch: GeminiRawMedicineResearch;
-    const compactParsed = compactGeminiMedicineResearchSchema.safeParse(parsedJson);
+    const compactParsed = parseCompactGeminiResearchResilient(parsedJson);
     if (compactParsed.success) {
+      if (compactParsed.sanitizedFields.length > 0) {
+        this.log.warn(
+          {
+            event: 'medicine_research.lookup.fields_sanitized',
+            cacheKey: identity.cacheKey,
+            sanitizedFields: compactParsed.sanitizedFields,
+          },
+          'Sanitized malformed optional field(s) in Gemini medicine research output while preserving valid fields',
+        );
+      }
       rawResearch = expandCompactResearchToRaw(
         compactParsed.data,
         fallbackTitles,
@@ -465,7 +480,6 @@ export class MedicineResearchService {
         this.log.warn(
           {
             event: 'medicine_research.lookup.schema_validation_failed',
-            compactIssueCount: compactParsed.error.issues.length,
             legacyIssueCount: legacyParsed.error.issues.length,
           },
           'Grounded medicine research failed strict Zod schema validation',
@@ -524,6 +538,8 @@ export class MedicineResearchService {
         researchScope: matchScope,
         partialCombinationCoverage: retrieval?.partialCombinationCoverage,
         uncoveredSalts: retrieval?.uncoveredSalts,
+        searchedProviders: retrieval?.searchedProviders,
+        retrievalHadProviderErrors: (retrieval?.providerErrors ?? 0) > 0,
       },
     );
 

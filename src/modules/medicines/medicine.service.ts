@@ -5,7 +5,10 @@ import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { r2StorageService } from '../../services/storage/r2.service.js';
 import { NotificationService } from '../notifications/notification.service.js';
-import { getLatestBatchForMedicine } from '../batches/batch.service.js';
+import {
+  getLatestBatchForMedicine,
+  getLatestBatchWithCommercialDetailsForMedicine,
+} from '../batches/batch.service.js';
 import { formatCompositionDisplayText } from '../compositions/composition.utils.js';
 import {
   canonicalizeVerifiedSpelling,
@@ -69,7 +72,7 @@ const medicineInclude = {
   mr: { select: { id: true, name: true, company: true, phone: true } },
   batches: {
     orderBy: { createdAt: 'desc' as const },
-    take: 1,
+    take: 20,
     include: {
       commercialDetails: {
         include: {
@@ -181,9 +184,33 @@ export interface MedicineStore extends ReferenceStore {
   };
 }
 
+/**
+ * Consistent active-batch selection strategy aligned with getLatestBatchWithCommercialDetailsForMedicine:
+ * prefers the batch carrying CommercialDetails with the newest commercialDetails.updatedAt
+ * (tie-breaking by batch.createdAt desc), falling back to the newest batch by createdAt.
+ */
+export const selectActiveCommercialBatch = (
+  batches: readonly BatchWithCommercial[] | undefined,
+): BatchWithCommercial | null => {
+  if (!batches || batches.length === 0) return null;
+  const withCommercial = batches.filter((b) => b.commercialDetails !== null);
+  if (withCommercial.length === 0) {
+    return batches[0] ?? null;
+  }
+  const sorted = [...withCommercial].sort((a, b) => {
+    const updA = a.commercialDetails?.updatedAt ? new Date(a.commercialDetails.updatedAt).getTime() : 0;
+    const updB = b.commercialDetails?.updatedAt ? new Date(b.commercialDetails.updatedAt).getTime() : 0;
+    if (updA !== updB) return updB - updA;
+    const crtA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const crtB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return crtB - crtA;
+  });
+  return sorted[0] ?? null;
+};
+
 const toPublicMedicine = (medicine: MedicineRecord): PublicMedicine => {
-  const latestBatch = medicine.batches && medicine.batches.length > 0 ? medicine.batches[0] : null;
-  const commDetails = latestBatch?.commercialDetails || null;
+  const activeBatch = selectActiveCommercialBatch(medicine.batches);
+  const commDetails = activeBatch?.commercialDetails || null;
 
   return {
     id: medicine.id,
@@ -237,8 +264,8 @@ const getOrderBy = (
 };
 
 const getMedicineMarginPercent = (medicine: MedicineRecord): number | null => {
-  const latestBatch = medicine.batches && medicine.batches.length > 0 ? medicine.batches[0] : null;
-  const comm = latestBatch?.commercialDetails ?? null;
+  const activeBatch = selectActiveCommercialBatch(medicine.batches);
+  const comm = activeBatch?.commercialDetails ?? null;
   if (!comm) {
     return null;
   }
@@ -888,7 +915,36 @@ export const updateMedicine = async (
     } : undefined);
 
     if (commData && userId) {
-      let latestBatch = await getLatestBatchForMedicine(id, tx as unknown as typeof prisma);
+      let latestBatch: Awaited<ReturnType<typeof getLatestBatchWithCommercialDetailsForMedicine>>;
+      if (input.commercialDetailsBatchId) {
+        const explicitBatch = await tx.batch.findUnique({
+          where: { id: input.commercialDetailsBatchId },
+          include: {
+            medicine: { select: { id: true, name: true, active: true } },
+            commercialDetails: {
+              include: {
+                updatedByUser: { select: { id: true, name: true } },
+              },
+            },
+          },
+        });
+        if (!explicitBatch || explicitBatch.medicineId !== id) {
+          throw new AppError(
+            400,
+            'INVALID_BATCH_FOR_MEDICINE',
+            'The specified commercialDetailsBatchId does not belong to this medicine',
+          );
+        }
+        latestBatch = explicitBatch;
+      } else {
+        latestBatch = await getLatestBatchWithCommercialDetailsForMedicine(
+          id,
+          tx as unknown as typeof prisma,
+        );
+        if (!latestBatch) {
+          latestBatch = await getLatestBatchForMedicine(id, tx as unknown as typeof prisma);
+        }
+      }
       if (!latestBatch) {
         if (commData.mrp === undefined) {
           throw new AppError(

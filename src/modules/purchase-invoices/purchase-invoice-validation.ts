@@ -25,16 +25,32 @@ export interface ValidatedInvoiceDocumentClassification extends InvoiceDocumentC
 }
 
 export interface CalculatedLineCommercials {
-  /** Combined GST % derived either directly from printed gstPercent or deterministically from SGST+CGST / IGST. */
+  /** Effective purchase rate recovered from purchaseRate, PTR, or rateAfterDiscount (when unambiguous). */
+  effectivePurchaseRate: number | null;
+  effectivePurchaseRateSource:
+    | 'PRINTED_PURCHASE_RATE'
+    | 'PRINTED_PTR'
+    | 'PRINTED_RATE_AFTER_DISCOUNT'
+    | 'NONE';
+  /** Combined GST % derived either directly from printed gstPercent or deterministically from SGST+CGST / IGST / gstAmount. */
   effectiveGstPercent: number | null;
-  effectiveGstSource: 'PRINTED_GST' | 'CALCULATED_SGST_PLUS_CGST' | 'PRINTED_IGST' | 'NONE';
-  /** Effective discount % either printed on the line or transparently derived from invoice-level totalDiscountAmount / subTotal. */
+  effectiveGstSource:
+    | 'PRINTED_GST'
+    | 'CALCULATED_SGST_PLUS_CGST'
+    | 'PRINTED_IGST'
+    | 'CALCULATED_FROM_GST_AMOUNT'
+    | 'NONE';
+  /** Effective discount % either printed on the line or transparently derived from line discountAmount or header totalDiscountAmount. */
   effectiveDiscountPercent: number | null;
-  effectiveDiscountSource: 'PRINTED_LINE_DISCOUNT' | 'CALCULATED_FROM_HEADER_DISCOUNT' | 'NONE';
+  effectiveDiscountSource:
+    | 'PRINTED_LINE_DISCOUNT'
+    | 'CALCULATED_FROM_LINE_DISCOUNT_AMOUNT'
+    | 'CALCULATED_FROM_HEADER_DISCOUNT'
+    | 'NONE';
   /** Derived scheme text e.g. "50+10" when both paid qty and free qty are printed. */
   derivedScheme: string | null;
   derivedSchemeSource: 'PRINTED' | 'CALCULATED_FROM_QTY_FREE' | 'NONE';
-  /** Deterministic expected gross line amount = quantity * purchaseRate (when both printed). */
+  /** Deterministic expected gross line amount = quantity * effectivePurchaseRate (when both printed). */
   expectedGrossAmount: number | null;
   /** Deterministic commercial metrics computed using existing calculateCommercialMetrics(). */
   commercialMetrics: CommercialMetrics | null;
@@ -462,11 +478,40 @@ export function validateInvoiceDeterministically(
       };
     }
 
-    // Commercial sanity guard: purchaseRate > MRP suggests potential column swap
+    // Deterministic effective purchase rate recovery (purchaseRate > ptr > unambiguous rateAfterDiscount)
+    let effectivePurchaseRate: number | null = null;
+    let effectivePurchaseRateSource: CalculatedLineCommercials['effectivePurchaseRateSource'] = 'NONE';
+    if (printed.purchaseRate.value !== null) {
+      effectivePurchaseRate = round2(printed.purchaseRate.value);
+      effectivePurchaseRateSource = 'PRINTED_PURCHASE_RATE';
+    } else if (printed.ptr.value !== null) {
+      effectivePurchaseRate = round2(printed.ptr.value);
+      effectivePurchaseRateSource = 'PRINTED_PTR';
+    } else if (printed.rateAfterDiscount.value !== null) {
+      const hasSeparateDiscount =
+        (printed.discountPercent.value !== null && printed.discountPercent.value > 0) ||
+        (printed.discountAmount.value !== null && printed.discountAmount.value > 0);
+      if (!hasSeparateDiscount) {
+        effectivePurchaseRate = round2(printed.rateAfterDiscount.value);
+        effectivePurchaseRateSource = 'PRINTED_RATE_AFTER_DISCOUNT';
+      } else {
+        lineIssues.push({
+          scope: 'LINE_ITEM',
+          lineIndex,
+          field: 'purchaseRate',
+          code: 'RATE_AFTER_DISCOUNT_AMBIGUOUS',
+          severity: 'WARNING',
+          message:
+            'Only rate-after-discount and a separate discount were printed without a pre-discount rate; verify purchase rate manually to avoid double-counting discount.',
+        });
+      }
+    }
+
+    // Commercial sanity guard: effectivePurchaseRate > MRP suggests potential column swap
     if (
       printed.mrp.value !== null &&
-      printed.purchaseRate.value !== null &&
-      printed.purchaseRate.value > printed.mrp.value
+      effectivePurchaseRate !== null &&
+      effectivePurchaseRate > printed.mrp.value
     ) {
       lineIssues.push({
         scope: 'LINE_ITEM',
@@ -474,8 +519,60 @@ export function validateInvoiceDeterministically(
         field: 'purchaseRate',
         code: 'PURCHASE_RATE_EXCEEDS_MRP',
         severity: 'WARNING',
-        message: `Purchase rate (₹${printed.purchaseRate.value}) exceeds printed MRP (₹${printed.mrp.value}); verify MRP vs Purchase Rate columns.`,
+        message: `Purchase rate (₹${effectivePurchaseRate}) exceeds printed MRP (₹${printed.mrp.value}); verify MRP vs Purchase Rate columns.`,
       });
+    }
+
+    // Expected gross amount (paid qty * effectivePurchaseRate)
+    let expectedGrossAmount: number | null = null;
+    if (printed.quantity.value !== null && effectivePurchaseRate !== null) {
+      expectedGrossAmount = round2(printed.quantity.value * effectivePurchaseRate);
+    }
+
+    // Deterministic discount % derivation (never overwrites printed.discountPercent!)
+    let effectiveDiscountPercent: number | null = null;
+    let effectiveDiscountSource: CalculatedLineCommercials['effectiveDiscountSource'] = 'NONE';
+    if (printed.discountPercent.value !== null) {
+      effectiveDiscountPercent = round2(printed.discountPercent.value);
+      effectiveDiscountSource = 'PRINTED_LINE_DISCOUNT';
+    } else if (
+      printed.discountAmount.value !== null &&
+      printed.discountAmount.value >= 0 &&
+      expectedGrossAmount !== null &&
+      expectedGrossAmount > 0 &&
+      effectivePurchaseRateSource !== 'PRINTED_RATE_AFTER_DISCOUNT'
+    ) {
+      // Only derive % when the base amount is unambiguous (paid qty * rate) and discount <= gross.
+      // If freeQuantity > 0 and netLineAmount does not support paid-qty gross basis, leave unset as ambiguous.
+      const candidatePct = round2((printed.discountAmount.value / expectedGrossAmount) * 100);
+      const hasFreeQty = (printed.freeQuantity.value ?? 0) > 0;
+      let isAmbiguousBasis = candidatePct < 0 || candidatePct > 100;
+      if (!isAmbiguousBasis && hasFreeQty && printed.netLineAmount.value !== null) {
+        const postDiscBase = expectedGrossAmount - printed.discountAmount.value;
+        // Net line amount should be >= postDiscBase (before GST) and <= postDiscBase * 1.30 (after up to 28% GST)
+        if (
+          printed.netLineAmount.value < postDiscBase * 0.95 ||
+          printed.netLineAmount.value > postDiscBase * 1.32
+        ) {
+          isAmbiguousBasis = true;
+        }
+      }
+      if (!isAmbiguousBasis) {
+        effectiveDiscountPercent = candidatePct;
+        effectiveDiscountSource = 'CALCULATED_FROM_LINE_DISCOUNT_AMOUNT';
+      } else {
+        lineIssues.push({
+          scope: 'LINE_ITEM',
+          lineIndex,
+          field: 'discountPercent',
+          code: 'DISCOUNT_BASIS_AMBIGUOUS',
+          severity: 'WARNING',
+          message: `Line discount amount (₹${printed.discountAmount.value}) could not be unambiguously converted to a percentage; review manually.`,
+        });
+      }
+    } else if (impliedHeaderDiscountPercent !== null) {
+      effectiveDiscountPercent = impliedHeaderDiscountPercent;
+      effectiveDiscountSource = 'CALCULATED_FROM_HEADER_DISCOUNT';
     }
 
     // Deterministic GST % derivation (clearly marked calculated vs printed)
@@ -490,6 +587,38 @@ export function validateInvoiceDeterministically(
     } else if (printed.igstPercent.value !== null) {
       effectiveGstPercent = round2(printed.igstPercent.value);
       effectiveGstSource = 'PRINTED_IGST';
+    } else if (
+      printed.gstAmount.value !== null &&
+      printed.gstAmount.value >= 0 &&
+      expectedGrossAmount !== null &&
+      expectedGrossAmount > 0
+    ) {
+      // Derive GST % from gstAmount ONLY when taxable base is established and matches a standard GST slab (0, 5, 12, 18, 28%)
+      const discountAmt =
+        printed.discountAmount.value !== null
+          ? printed.discountAmount.value
+          : effectiveDiscountPercent !== null
+            ? round2((expectedGrossAmount * effectiveDiscountPercent) / 100)
+            : 0;
+      const taxableBase = round2(expectedGrossAmount - discountAmt);
+      if (taxableBase > 0) {
+        const rawGstPct = (printed.gstAmount.value / taxableBase) * 100;
+        const standardSlabs = [0, 5, 12, 18, 28];
+        const matchedSlab = standardSlabs.find((slab) => Math.abs(rawGstPct - slab) <= 0.5);
+        if (matchedSlab !== undefined) {
+          effectiveGstPercent = matchedSlab;
+          effectiveGstSource = 'CALCULATED_FROM_GST_AMOUNT';
+        } else {
+          lineIssues.push({
+            scope: 'LINE_ITEM',
+            lineIndex,
+            field: 'gstPercent',
+            code: 'GST_BASIS_AMBIGUOUS',
+            severity: 'WARNING',
+            message: `Printed GST amount (₹${printed.gstAmount.value}) did not cleanly match a standard GST slab on taxable base ₹${taxableBase}; enter GST % manually.`,
+          });
+        }
+      }
     }
 
     if (effectiveGstPercent !== null && (effectiveGstPercent < 0 || effectiveGstPercent > 100)) {
@@ -503,17 +632,6 @@ export function validateInvoiceDeterministically(
       });
       effectiveGstPercent = null;
       effectiveGstSource = 'NONE';
-    }
-
-    // Deterministic discount % derivation (never overwrites printed.discountPercent!)
-    let effectiveDiscountPercent: number | null = null;
-    let effectiveDiscountSource: CalculatedLineCommercials['effectiveDiscountSource'] = 'NONE';
-    if (printed.discountPercent.value !== null) {
-      effectiveDiscountPercent = round2(printed.discountPercent.value);
-      effectiveDiscountSource = 'PRINTED_LINE_DISCOUNT';
-    } else if (impliedHeaderDiscountPercent !== null) {
-      effectiveDiscountPercent = impliedHeaderDiscountPercent;
-      effectiveDiscountSource = 'CALCULATED_FROM_HEADER_DISCOUNT';
     }
 
     // Deterministic scheme derivation (only when free qty > 0 or schemeText printed)
@@ -536,14 +654,11 @@ export function validateInvoiceDeterministically(
       derivedSchemeSource = 'PRINTED';
     }
 
-    // Expected gross amount cross-check (paid qty * purchase rate)
-    let expectedGrossAmount: number | null = null;
-    if (printed.quantity.value !== null && printed.purchaseRate.value !== null) {
-      expectedGrossAmount = round2(printed.quantity.value * printed.purchaseRate.value);
+    // Expected gross amount cross-check (paid qty * effectivePurchaseRate)
+    if (expectedGrossAmount !== null && printed.netLineAmount.value !== null) {
       if (
-        printed.netLineAmount.value !== null &&
         Math.abs(expectedGrossAmount - printed.netLineAmount.value) >
-          Math.max(1, expectedGrossAmount * 0.35)
+        Math.max(1, expectedGrossAmount * 0.35)
       ) {
         lineIssues.push({
           scope: 'LINE_ITEM',
@@ -556,11 +671,11 @@ export function validateInvoiceDeterministically(
       }
     }
 
-    // Compute authoritative margin metrics via existing commercial.utils.ts when MRP & purchaseRate exist
+    // Compute authoritative margin metrics via existing commercial.utils.ts when MRP & effectivePurchaseRate exist
     let commercialMetrics: CommercialMetrics | null = null;
-    if (printed.mrp.value !== null && printed.purchaseRate.value !== null) {
+    if (printed.mrp.value !== null && effectivePurchaseRate !== null) {
       commercialMetrics = calculateCommercialMetrics(
-        printed.purchaseRate.value,
+        effectivePurchaseRate,
         printed.mrp.value,
         effectiveDiscountPercent ?? 0,
         derivedScheme,
@@ -574,6 +689,8 @@ export function validateInvoiceDeterministically(
       lineIndex,
       printed,
       calculated: {
+        effectivePurchaseRate,
+        effectivePurchaseRateSource,
         effectiveGstPercent,
         effectiveGstSource,
         effectiveDiscountPercent,

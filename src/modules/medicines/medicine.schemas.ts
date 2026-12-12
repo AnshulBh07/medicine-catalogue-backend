@@ -239,6 +239,7 @@ export const updateMedicineSchema = z
     compositionId: z.string().uuid().optional(),
     salts: z.array(saltInputSchema).min(1).optional(),
     compositionSalts: z.array(saltInputSchema).min(1).optional(),
+    commercialDetailsBatchId: z.string().uuid().optional(),
     commercialDetails: updateCommercialDetailsNestedSchema.optional(),
     purchaseRate: money.optional(),
     mrp: money.optional(),

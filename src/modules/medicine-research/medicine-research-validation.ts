@@ -308,29 +308,36 @@ const ALLOWED_AGE_GROUPS = [
   'All Ages',
 ];
 
-function mapAgeGroupToExistingOption(raw: string | null): string | null {
+export function mapAgeGroupToExistingOption(raw: string | null): string | null {
   if (!raw) return null;
-  const lower = raw.toLowerCase();
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
   const exact = ALLOWED_AGE_GROUPS.find((opt) => opt.toLowerCase() === lower);
   if (exact) return exact;
-  const hasAdult = lower.includes('adult');
+  const hasAdult = /\badults?\b/.test(lower);
   const hasChildOrPediatric =
-    lower.includes('child') || lower.includes('pediatric') || lower.includes('paediatric');
-  if (hasAdult && (lower.includes('12') || lower.includes('40 kg') || hasChildOrPediatric)) {
-    return lower.includes('6') && !lower.includes('12') && !lower.includes('40 kg')
+    /\b(?:children|child|pediatric|paediatric|adolescents?)\b/.test(lower);
+  if (hasAdult && (/\b12\b/.test(lower) || lower.includes('40 kg') || hasChildOrPediatric)) {
+    return /\b6\b/.test(lower) && !/\b12\b/.test(lower) && !lower.includes('40 kg')
       ? 'Adults and children over 6'
       : 'Adults and children over 12';
   }
-  if (lower.includes('12')) return 'Adults and children over 12';
-  if (lower.includes('6')) return 'Adults and children over 6';
-  if (lower.includes('pediatric') || lower.includes('paediatric') || lower.includes('infant')) {
+  if (/\b(?:over|above|>=|≥)\s*12\b|\b12\s*(?:years?|yrs?)\b/.test(lower)) {
+    return 'Adults and children over 12';
+  }
+  if (/\b(?:over|above|>=|≥)\s*6\b|\b6\s*(?:years?|yrs?)\b/.test(lower)) {
+    return 'Adults and children over 6';
+  }
+  if (/\b(?:pediatric|paediatric|infants?|neonates?)\b/.test(lower)) {
     return 'Pediatric';
   }
-  if (lower.includes('child')) return 'Children';
-  if (lower.includes('elderly') || lower.includes('geriatric')) return 'Elderly';
-  if (lower.includes('all age')) return 'All Ages';
+  if (/\b(?:children|child)\b/.test(lower)) return 'Children';
+  if (/\b(?:elderly|geriatric|older\s+adults?)\b/.test(lower)) return 'Elderly';
+  if (/\ball\s+ages?\b/.test(lower)) return 'All Ages';
   if (hasAdult) return 'Adults';
-  return raw.slice(0, 100);
+  // Never return an unmapped free-text string that breaks DropdownSelect or invents an age group
+  return null;
 }
 
 /**
@@ -350,6 +357,8 @@ export function validateAndGroundMedicineResearch(
     researchScope?: ResearchMatchScope;
     partialCombinationCoverage?: boolean;
     uncoveredSalts?: string[];
+    searchedProviders?: string[];
+    retrievalHadProviderErrors?: boolean;
   },
 ): ValidatedMedicineResearchResult {
   const { citations, searchQueries } = extractGroundedCitations(
@@ -377,9 +386,19 @@ export function validateAndGroundMedicineResearch(
       : request.brandName?.trim() || 'Unknown Medicine');
 
   if (!groundedWithWebSearch) {
-    safetyWarnings.push(
-      'No external web grounding sources were returned by Google Search. Ungrounded model claims have been withheld.',
-    );
+    const providerList =
+      options?.searchedProviders && options.searchedProviders.length > 0
+        ? options.searchedProviders.join(', ')
+        : 'FDA OpenFDA, NIH DailyMed, and NIH PubChem';
+    if (options?.retrievalHadProviderErrors) {
+      safetyWarnings.push(
+        `Public drug reference lookup (${providerList}) encountered a temporary retrieval error. No ungrounded claims were generated; please retry or enter details from official product labeling.`,
+      );
+    } else {
+      safetyWarnings.push(
+        `No matching official regulatory or reference monograph was found across searched public sources (${providerList}). This formulation (including India-specific fixed-dose combinations) may not be covered in these databases; ungrounded model claims have been withheld.`,
+      );
+    }
   } else if (authoritativeSourceCount === 0) {
     safetyWarnings.push(
       'Only retail/unverified web sources were retrieved; authoritative regulatory or clinical prescribing sources were not found. High-risk clinical fields were withheld.',
@@ -421,7 +440,9 @@ export function validateAndGroundMedicineResearch(
         hasAuthoritativeSource: false,
         conflictNote: rawField.conflictNote,
         safetyNote: !groundedWithWebSearch
-          ? 'Withheld because no live web grounding source was retrieved.'
+          ? options?.retrievalHadProviderErrors
+            ? 'Withheld because public regulatory source retrieval failed temporarily.'
+            : 'Withheld because no matching official regulatory or reference monograph was found.'
           : 'Withheld due to formulation/strength mismatch.',
       };
     }

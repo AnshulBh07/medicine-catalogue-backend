@@ -10,7 +10,7 @@ import {
 } from '../ocr/ocr-composition-resolver.service.js';
 import type { MedicineResearchRequestInput } from './medicine-research.schemas.js';
 
-export const RESEARCH_IDENTITY_CACHE_VERSION = 'v2';
+export const RESEARCH_IDENTITY_CACHE_VERSION = 'v3';
 
 export type CanonicalResearchRoute =
   | 'ORAL'
@@ -96,8 +96,48 @@ export function normalizeRouteOfAdministration(
 
 function formatExactNumber(n: number): string {
   // Exact decimal representation without trailing zeroes or rounding
-  const str = String(n);
+  const str = Number(n.toPrecision(12)).toString();
   return str.includes('.') ? str.replace(/\.?0+$/, '') : str;
+}
+
+/**
+ * Normalizes equivalent mass units (G / MG / MCG) to a single canonical base (MCG)
+ * so equivalent strengths such as "1 G" and "1000 MG" or "0.5 MG" and "500 MCG"
+ * produce the exact same canonical research cache identity.
+ */
+export function normalizeStrengthForCacheKey(
+  amount: number | null,
+  unit: CompositionSaltUnit | null,
+): { normalizedAmount: string; normalizedUnit: string } {
+  if (amount === null || !Number.isFinite(amount) || !unit) {
+    return {
+      normalizedAmount: amount !== null && Number.isFinite(amount) ? formatExactNumber(amount) : 'UNSPEC',
+      normalizedUnit: unit ?? 'UNSPEC',
+    };
+  }
+
+  switch (unit) {
+    case 'G':
+      return {
+        normalizedAmount: formatExactNumber(amount * 1_000_000),
+        normalizedUnit: 'MCG',
+      };
+    case 'MG':
+      return {
+        normalizedAmount: formatExactNumber(amount * 1_000),
+        normalizedUnit: 'MCG',
+      };
+    case 'MCG':
+      return {
+        normalizedAmount: formatExactNumber(amount),
+        normalizedUnit: 'MCG',
+      };
+    default:
+      return {
+        normalizedAmount: formatExactNumber(amount),
+        normalizedUnit: unit,
+      };
+  }
 }
 
 function normalizeConcentrationBasisString(
@@ -186,9 +226,9 @@ export async function buildCanonicalResearchIdentity(
       );
       const canonName = canonicalizeVerifiedSpelling(normName);
       const resolvedId = ing.resolvedSaltId ?? orig?.saltId?.trim() ?? null;
-      const canonicalSaltKey = resolvedId
-        ? `salt:${resolvedId}`
-        : `name:${canonName}`;
+      // Always anchor canonicalSaltKey on the canonical normalized INN name (NEVER salt UUID)
+      // so Create mode (saltId: null) and Edit mode (saltId: <uuid>) hit the exact same cache entry.
+      const canonicalSaltKey = `name:${canonName}`;
       const perUnitCanonical = ing.perUnit ? mapRawIngredientUnitToCanonical(ing.perUnit) : null;
       return {
         canonicalSaltKey,
@@ -209,10 +249,12 @@ export async function buildCanonicalResearchIdentity(
       if (a.canonicalSaltKey !== b.canonicalSaltKey) {
         return a.canonicalSaltKey.localeCompare(b.canonicalSaltKey);
       }
-      const amtA = a.amount ?? -1;
-      const amtB = b.amount ?? -1;
-      if (amtA !== amtB) return amtA - amtB;
-      return (a.unit ?? '').localeCompare(b.unit ?? '');
+      const normA = normalizeStrengthForCacheKey(a.amount, a.unit);
+      const normB = normalizeStrengthForCacheKey(b.amount, b.unit);
+      if (normA.normalizedUnit !== normB.normalizedUnit) {
+        return normA.normalizedUnit.localeCompare(normB.normalizedUnit);
+      }
+      return normA.normalizedAmount.localeCompare(normB.normalizedAmount);
     });
   }
 
@@ -230,14 +272,18 @@ export async function buildCanonicalResearchIdentity(
       ? {
           v: RESEARCH_IDENTITY_CACHE_VERSION,
           t: keyType,
-          salts: canonicalSalts.map((s) => ({
-            k: s.canonicalSaltKey,
-            a: s.amount !== null ? formatExactNumber(s.amount) : 'UNSPEC',
-            u: s.unit ?? 'UNSPEC',
-            ru: s.unit === 'OTHER' ? (s.rawUnit?.toLowerCase().trim() ?? '') : '',
-            pa: s.perAmount !== null ? formatExactNumber(s.perAmount) : '',
-            pu: s.perUnit ?? '',
-          })),
+          salts: canonicalSalts.map((s) => {
+            const normStrength = normalizeStrengthForCacheKey(s.amount, s.unit);
+            const normPer = normalizeStrengthForCacheKey(s.perAmount, s.perUnit);
+            return {
+              k: s.canonicalSaltKey,
+              a: normStrength.normalizedAmount,
+              u: normStrength.normalizedUnit,
+              ru: s.unit === 'OTHER' ? (s.rawUnit?.toLowerCase().trim() ?? '') : '',
+              pa: s.perAmount !== null ? normPer.normalizedAmount : '',
+              pu: s.perUnit !== null ? normPer.normalizedUnit : '',
+            };
+          }),
           f: dosageForm,
           r: route,
           cb: concentrationBasis ?? '',

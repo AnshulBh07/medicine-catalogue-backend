@@ -86,6 +86,7 @@ export const environmentSchema = z
     R2_PUBLIC_URL: z.string().trim().optional(),
     GEMINI_OCR_ENABLED: booleanFlagSchema(false),
     GEMINI_API_KEY: z.preprocess(emptyStringToUndefined, z.string().trim().optional()),
+    OPENFDA_API_KEY: z.preprocess(emptyStringToUndefined, z.string().trim().optional()),
     GEMINI_MODEL: z.preprocess(
       emptyStringToUndefined,
       z.string().trim().min(1, 'GEMINI_MODEL must not be empty').default(DEFAULT_GEMINI_MODEL),

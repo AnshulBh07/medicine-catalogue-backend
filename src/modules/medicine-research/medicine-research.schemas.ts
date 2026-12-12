@@ -155,48 +155,222 @@ export const compactResearchFieldFlagSchema = z
   })
   .strict();
 
+const nullableTrimmedText = (maxLen: number) =>
+  z.preprocess((val) => {
+    if (val === null || val === undefined) return null;
+    if (typeof val !== 'string') return val;
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 3).trimEnd()}...` : trimmed;
+  }, z.string().min(1).max(maxLen).nullable());
+
 export const compactGeminiMedicineResearchSchema = z
   .object({
-    matchedProductSummary: z.string().trim().max(500).nullable(),
+    matchedProductSummary: nullableTrimmedText(500),
     formulationMatchStatus: z.enum([
       'EXACT_MATCH',
       'COMPOSITION_ONLY_MATCH',
       'UNCERTAIN',
       'MISMATCH',
     ]),
-    verificationNote: z.string().trim().max(800).nullable(),
+    verificationNote: nullableTrimmedText(800),
     sourceCategory: z.enum(RESEARCH_SOURCE_CATEGORIES),
-    shortDescription: z.string().trim().min(1).max(2000).nullable(),
-    uses: z.string().trim().min(1).max(4000).nullable(),
-    recommendedAgeGroup: z.string().trim().min(1).max(100).nullable(),
-    routeOfAdministration: z.string().trim().min(1).max(200).nullable(),
-    dosageInformation: z.string().trim().min(1).max(4000).nullable(),
-    precautions: z.string().trim().min(1).max(4000).nullable(),
-    warnings: z.string().trim().min(1).max(4000).nullable(),
-    contraindications: z.string().trim().min(1).max(4000).nullable(),
-    commonAdverseEffects: z.string().trim().min(1).max(4000).nullable(),
-    dosAndDonts: z.string().trim().min(1).max(4000).nullable(),
-    storageInstructions: z.string().trim().min(1).max(1500).nullable(),
-    prescriptionStatus: z.enum(['RX_REQUIRED', 'OTC', 'UNCERTAIN']).nullable(),
-    supportingSourceUrls: z.array(z.string().trim().min(1).max(2048)).max(10),
-    fieldFlags: z.array(compactResearchFieldFlagSchema).max(20),
-    sourceDisagreements: z
-      .array(
-        z
-          .object({
-            field: z.string().trim().min(1).max(100),
-            summary: z.string().trim().min(1).max(800),
-          })
-          .strict(),
-      )
-      .max(20),
-    overallDisclaimer: z.string().trim().min(1).max(1000),
+    shortDescription: nullableTrimmedText(2000),
+    uses: nullableTrimmedText(4000),
+    recommendedAgeGroup: nullableTrimmedText(500),
+    routeOfAdministration: nullableTrimmedText(200),
+    dosageInformation: nullableTrimmedText(4000),
+    precautions: nullableTrimmedText(4000),
+    warnings: nullableTrimmedText(4000),
+    contraindications: nullableTrimmedText(4000),
+    commonAdverseEffects: nullableTrimmedText(4000),
+    dosAndDonts: nullableTrimmedText(4000),
+    storageInstructions: nullableTrimmedText(1500),
+    prescriptionStatus: z.preprocess(
+      (val) => {
+        if (val === null || val === undefined) return null;
+        if (typeof val === 'string' && val.trim() === '') return null;
+        return val;
+      },
+      z.enum(['RX_REQUIRED', 'OTC', 'UNCERTAIN']).nullable(),
+    ),
+    supportingSourceUrls: z.preprocess(
+      (val) =>
+        Array.isArray(val)
+          ? val
+              .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+              .map((u) => u.trim().slice(0, 2048))
+              .slice(0, 10)
+          : [],
+      z.array(z.string().min(1).max(2048)).max(10),
+    ),
+    fieldFlags: z.preprocess(
+      (val) => (Array.isArray(val) ? val.slice(0, 20) : []),
+      z.array(compactResearchFieldFlagSchema).max(20),
+    ),
+    sourceDisagreements: z.preprocess(
+      (val) => (Array.isArray(val) ? val.slice(0, 20) : []),
+      z
+        .array(
+          z
+            .object({
+              field: z.string().trim().min(1).max(100),
+              summary: z.string().trim().min(1).max(800),
+            })
+            .strict(),
+        )
+        .max(20),
+    ),
+    overallDisclaimer: z.preprocess(
+      (val) =>
+        typeof val === 'string' && val.trim().length > 0
+          ? val.trim().slice(0, 1000)
+          : 'Reference information only. Verify against official prescribing information.',
+      z.string().min(1).max(1000),
+    ),
   })
   .strict();
 
 export type CompactGeminiMedicineResearch = z.infer<
   typeof compactGeminiMedicineResearchSchema
 >;
+
+/**
+ * Field-isolated resilient parser for compact Gemini research responses.
+ * If one optional field is malformed (wrong type / invalid enum / unexpected extra key),
+ * only that field is nulled rather than discarding all other valid grounded fields.
+ */
+export function parseCompactGeminiResearchResilient(
+  input: unknown,
+): { success: true; data: CompactGeminiMedicineResearch; sanitizedFields: string[] } | { success: false } {
+  const strictResult = compactGeminiMedicineResearchSchema.safeParse(input);
+  if (strictResult.success) {
+    return { success: true, data: strictResult.data, sanitizedFields: [] };
+  }
+
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { success: false };
+  }
+
+  const obj = input as Record<string, unknown>;
+  const validMatchStatuses = new Set(['EXACT_MATCH', 'COMPOSITION_ONLY_MATCH', 'UNCERTAIN', 'MISMATCH']);
+  const validSourceCategories = new Set<string>(RESEARCH_SOURCE_CATEGORIES);
+  const validRxStatuses = new Set(['RX_REQUIRED', 'OTC', 'UNCERTAIN']);
+
+  const formulationMatchStatus =
+    typeof obj.formulationMatchStatus === 'string' && validMatchStatuses.has(obj.formulationMatchStatus)
+      ? (obj.formulationMatchStatus as CompactGeminiMedicineResearch['formulationMatchStatus'])
+      : null;
+
+  // Require at least a valid formulationMatchStatus or sourceCategory plus at least one known clinical key
+  const clinicalKeys = [
+    'shortDescription',
+    'uses',
+    'recommendedAgeGroup',
+    'routeOfAdministration',
+    'dosageInformation',
+    'precautions',
+    'warnings',
+    'contraindications',
+    'commonAdverseEffects',
+    'dosAndDonts',
+    'storageInstructions',
+    'prescriptionStatus',
+  ];
+  const hasAnyClinicalKey = clinicalKeys.some((k) => k in obj);
+  if (!formulationMatchStatus || !hasAnyClinicalKey) {
+    return { success: false };
+  }
+
+  const sanitizedFields: string[] = [];
+  const cleanStr = (key: string, maxLen: number): string | null => {
+    const val = obj[key];
+    if (val === null || val === undefined) return null;
+    if (typeof val !== 'string') {
+      sanitizedFields.push(key);
+      return null;
+    }
+    const trimmed = val.trim();
+    if (!trimmed) return null;
+    return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 3).trimEnd()}...` : trimmed;
+  };
+
+  let prescriptionStatus: CompactGeminiMedicineResearch['prescriptionStatus'] = null;
+  if (typeof obj.prescriptionStatus === 'string' && validRxStatuses.has(obj.prescriptionStatus.trim())) {
+    prescriptionStatus = obj.prescriptionStatus.trim() as CompactGeminiMedicineResearch['prescriptionStatus'];
+  } else if (obj.prescriptionStatus !== null && obj.prescriptionStatus !== undefined && obj.prescriptionStatus !== '') {
+    sanitizedFields.push('prescriptionStatus');
+  }
+
+  const sourceCategory =
+    typeof obj.sourceCategory === 'string' && validSourceCategories.has(obj.sourceCategory)
+      ? (obj.sourceCategory as CompactGeminiMedicineResearch['sourceCategory'])
+      : 'UNKNOWN';
+
+  const fieldFlags: CompactGeminiMedicineResearch['fieldFlags'] = [];
+  if (Array.isArray(obj.fieldFlags)) {
+    for (const item of obj.fieldFlags.slice(0, 20)) {
+      const parsedFlag = compactResearchFieldFlagSchema.safeParse(item);
+      if (parsedFlag.success) {
+        fieldFlags.push(parsedFlag.data);
+      } else {
+        sanitizedFields.push('fieldFlags');
+      }
+    }
+  }
+
+  const sourceDisagreements: CompactGeminiMedicineResearch['sourceDisagreements'] = [];
+  if (Array.isArray(obj.sourceDisagreements)) {
+    for (const item of obj.sourceDisagreements.slice(0, 20)) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof (item as Record<string, unknown>).field === 'string' &&
+        typeof (item as Record<string, unknown>).summary === 'string'
+      ) {
+        const f = ((item as Record<string, unknown>).field as string).trim().slice(0, 100);
+        const s = ((item as Record<string, unknown>).summary as string).trim().slice(0, 800);
+        if (f && s) {
+          sourceDisagreements.push({ field: f, summary: s });
+        }
+      }
+    }
+  }
+
+  const supportingSourceUrls = Array.isArray(obj.supportingSourceUrls)
+    ? obj.supportingSourceUrls
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((u) => u.trim().slice(0, 2048))
+        .slice(0, 10)
+    : [];
+
+  const candidate: CompactGeminiMedicineResearch = {
+    matchedProductSummary: cleanStr('matchedProductSummary', 500),
+    formulationMatchStatus,
+    verificationNote: cleanStr('verificationNote', 800),
+    sourceCategory,
+    shortDescription: cleanStr('shortDescription', 2000),
+    uses: cleanStr('uses', 4000),
+    recommendedAgeGroup: cleanStr('recommendedAgeGroup', 500),
+    routeOfAdministration: cleanStr('routeOfAdministration', 200),
+    dosageInformation: cleanStr('dosageInformation', 4000),
+    precautions: cleanStr('precautions', 4000),
+    warnings: cleanStr('warnings', 4000),
+    contraindications: cleanStr('contraindications', 4000),
+    commonAdverseEffects: cleanStr('commonAdverseEffects', 4000),
+    dosAndDonts: cleanStr('dosAndDonts', 4000),
+    storageInstructions: cleanStr('storageInstructions', 1500),
+    prescriptionStatus,
+    supportingSourceUrls,
+    fieldFlags,
+    sourceDisagreements,
+    overallDisclaimer:
+      cleanStr('overallDisclaimer', 1000) ??
+      'Reference information only. Verify against official prescribing information.',
+  };
+
+  return { success: true, data: candidate, sanitizedFields };
+}
 
 export function expandCompactResearchToRaw(
   compact: CompactGeminiMedicineResearch,
