@@ -298,8 +298,8 @@ describe('Feature A: AI Purchase Invoice Extraction & Commercial Integrity', () 
     });
     expect(extracted.extraction.lineItems).toHaveLength(1);
     expect(generateContent).toHaveBeenCalledTimes(1);
-    // Ensure maxAttempts: 1 was passed so quota is never retried automatically
-    expect(generateContent.mock.calls[0]?.[0]?.maxAttempts).toBe(1);
+    // Transient retry policy is delegated to GeminiProviderService (permanent quota errors still never retry)
+    expect(generateContent.mock.calls[0]?.[0]?.maxAttempts).toBeUndefined();
   });
 
   it('enforces ADMIN-only RBAC on purchase invoice and distributor HTTP endpoints', async () => {

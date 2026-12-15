@@ -262,7 +262,7 @@ describe('GeminiProviderService (Phase A Foundation)', () => {
     expect(networkResult.attempts).toBe(2);
     expect(networkRecoverMock).toHaveBeenCalledTimes(2);
 
-    // Case 2: Persistent 503 retries once (2 total attempts max) then fails with AI_MODEL_UNAVAILABLE
+    // Case 2: Persistent 503 retries up to configured maxRetries (default 2 retries = 3 total attempts) then fails with AI_MODEL_UNAVAILABLE
     const persistent503Mock = vi
       .fn()
       .mockRejectedValue(Object.assign(new Error('Service Unavailable'), { status: 503 }));
@@ -279,10 +279,11 @@ describe('GeminiProviderService (Phase A Foundation)', () => {
       service503.generateContent({ contents: 'retry 503' }),
     ).rejects.toMatchObject({
       code: 'AI_MODEL_UNAVAILABLE',
+      category: 'MODEL_UNAVAILABLE',
       providerStatus: 503,
       retryable: true,
     });
-    expect(persistent503Mock).toHaveBeenCalledTimes(2);
+    expect(persistent503Mock).toHaveBeenCalledTimes(3);
     expect(service503.getActiveRequestCount()).toBe(0);
   });
 
@@ -356,6 +357,7 @@ describe('GeminiProviderService (Phase A Foundation)', () => {
         enabled: true,
         apiKey: FAKE_API_KEY,
         maxConcurrent: 2,
+        concurrencyWaitMs: 0,
         timeoutMs: 5000,
         retryDelayMs: 0,
       },
@@ -370,13 +372,14 @@ describe('GeminiProviderService (Phase A Foundation)', () => {
 
     expect(service.getActiveRequestCount()).toBe(2);
 
-    // 3rd concurrent request must be rejected immediately without invoking SDK
+    // 3rd concurrent request must be rejected immediately when concurrencyWaitMs=0 without invoking SDK
     await expect(
       service.generateContent({ contents: 'req-3-overflow' }),
     ).rejects.toMatchObject({
-      code: 'AI_QUOTA_EXCEEDED',
+      code: 'AI_RATE_LIMITED',
+      category: 'RATE_LIMITED',
       statusCode: 429,
-      retryable: false,
+      retryable: true,
     });
     expect(generateContentMock).toHaveBeenCalledTimes(2);
 

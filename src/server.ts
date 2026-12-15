@@ -7,6 +7,7 @@ import {
   startNotificationScheduler,
   stopNotificationScheduler,
 } from './modules/notifications/notification.scheduler.js';
+import { ocrAiExtractionService } from './modules/ocr/ocr-ai-extraction.service.js';
 import { geminiProviderService } from './services/ai/gemini.service.js';
 
 const startServer = async (): Promise<void> => {
@@ -35,6 +36,7 @@ const startServer = async (): Promise<void> => {
     stopScheduler: async () => {
       await stopNotificationScheduler();
       geminiProviderService.shutdown();
+      ocrAiExtractionService.clearCache();
     },
   });
 

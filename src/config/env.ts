@@ -29,6 +29,10 @@ const defaultDevCorsOrigins = 'http://localhost:8081,http://127.0.0.1:8081';
 export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 export const DEFAULT_GEMINI_TIMEOUT_MS = 15_000;
 export const DEFAULT_GEMINI_MAX_CONCURRENT = 2;
+export const DEFAULT_GEMINI_MAX_RETRIES = 2;
+export const DEFAULT_GEMINI_RETRY_BASE_DELAY_MS = 500;
+export const DEFAULT_GEMINI_REQUEST_DEADLINE_MS = 30_000;
+export const DEFAULT_GEMINI_CONCURRENCY_WAIT_MS = 3_000;
 
 const emptyStringToUndefined = (value: unknown): unknown =>
   typeof value === 'string' && value.trim() === '' ? undefined : value;
@@ -91,6 +95,10 @@ export const environmentSchema = z
       emptyStringToUndefined,
       z.string().trim().min(1, 'GEMINI_MODEL must not be empty').default(DEFAULT_GEMINI_MODEL),
     ),
+    GEMINI_FALLBACK_MODEL: z.preprocess(
+      emptyStringToUndefined,
+      z.string().trim().min(1, 'GEMINI_FALLBACK_MODEL must not be empty').optional(),
+    ),
     GEMINI_TIMEOUT_MS: z.preprocess(
       emptyStringToUndefined,
       z.coerce
@@ -100,6 +108,33 @@ export const environmentSchema = z
         .max(120_000, 'GEMINI_TIMEOUT_MS must not exceed 120000ms')
         .default(DEFAULT_GEMINI_TIMEOUT_MS),
     ),
+    GEMINI_REQUEST_DEADLINE_MS: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce
+        .number()
+        .int('GEMINI_REQUEST_DEADLINE_MS must be an integer')
+        .min(100, 'GEMINI_REQUEST_DEADLINE_MS must be at least 100ms')
+        .max(180_000, 'GEMINI_REQUEST_DEADLINE_MS must not exceed 180000ms')
+        .default(DEFAULT_GEMINI_REQUEST_DEADLINE_MS),
+    ),
+    GEMINI_MAX_RETRIES: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce
+        .number()
+        .int('GEMINI_MAX_RETRIES must be an integer')
+        .min(0, 'GEMINI_MAX_RETRIES must be at least 0')
+        .max(5, 'GEMINI_MAX_RETRIES must not exceed 5')
+        .default(DEFAULT_GEMINI_MAX_RETRIES),
+    ),
+    GEMINI_RETRY_BASE_DELAY_MS: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce
+        .number()
+        .int('GEMINI_RETRY_BASE_DELAY_MS must be an integer')
+        .min(0, 'GEMINI_RETRY_BASE_DELAY_MS must be at least 0ms')
+        .max(30_000, 'GEMINI_RETRY_BASE_DELAY_MS must not exceed 30000ms')
+        .default(DEFAULT_GEMINI_RETRY_BASE_DELAY_MS),
+    ),
     GEMINI_MAX_CONCURRENT: z.preprocess(
       emptyStringToUndefined,
       z.coerce
@@ -108,6 +143,15 @@ export const environmentSchema = z
         .min(1, 'GEMINI_MAX_CONCURRENT must be at least 1')
         .max(20, 'GEMINI_MAX_CONCURRENT must not exceed 20')
         .default(DEFAULT_GEMINI_MAX_CONCURRENT),
+    ),
+    GEMINI_CONCURRENCY_WAIT_MS: z.preprocess(
+      emptyStringToUndefined,
+      z.coerce
+        .number()
+        .int('GEMINI_CONCURRENCY_WAIT_MS must be an integer')
+        .min(0, 'GEMINI_CONCURRENCY_WAIT_MS must be at least 0ms')
+        .max(30_000, 'GEMINI_CONCURRENCY_WAIT_MS must not exceed 30000ms')
+        .default(DEFAULT_GEMINI_CONCURRENCY_WAIT_MS),
     ),
   })
   .superRefine((data, ctx) => {
@@ -184,9 +228,15 @@ export const parseEnvironment = (raw: Record<string, unknown> = process.env) => 
       raw.PUBLIC_URL,
     GEMINI_OCR_ENABLED: raw.GEMINI_OCR_ENABLED,
     GEMINI_API_KEY: raw.GEMINI_API_KEY,
+    OPENFDA_API_KEY: raw.OPENFDA_API_KEY,
     GEMINI_MODEL: raw.GEMINI_MODEL,
+    GEMINI_FALLBACK_MODEL: raw.GEMINI_FALLBACK_MODEL,
     GEMINI_TIMEOUT_MS: raw.GEMINI_TIMEOUT_MS,
+    GEMINI_REQUEST_DEADLINE_MS: raw.GEMINI_REQUEST_DEADLINE_MS,
+    GEMINI_MAX_RETRIES: raw.GEMINI_MAX_RETRIES,
+    GEMINI_RETRY_BASE_DELAY_MS: raw.GEMINI_RETRY_BASE_DELAY_MS,
     GEMINI_MAX_CONCURRENT: raw.GEMINI_MAX_CONCURRENT,
+    GEMINI_CONCURRENCY_WAIT_MS: raw.GEMINI_CONCURRENCY_WAIT_MS,
   };
 
   const parsed = environmentSchema.safeParse(payload);

@@ -7,6 +7,7 @@ import {
   type GeminiGenerateContentResult,
   type GeminiProviderLogger,
 } from '../../services/ai/gemini.service.js';
+import { SingleFlightCoordinator } from '../../services/ai/single-flight.js';
 import type { CompositionResolverStore } from '../ocr/ocr-composition-resolver.service.js';
 import {
   DEFAULT_COMPLETE_CACHE_TTL_MS,
@@ -194,7 +195,7 @@ export class MedicineResearchService {
   private readonly now: () => number;
   private readonly useGeminiGoogleSearch: boolean;
   private readonly log: GeminiProviderLogger;
-  private readonly inFlightRequests = new Map<string, Promise<MedicineResearchResponse>>();
+  private readonly singleFlight = new SingleFlightCoordinator<MedicineResearchResponse>();
 
   constructor(dependencies?: MedicineResearchDependencies) {
     const isCustomTestWiring = Boolean(dependencies?.provider || dependencies?.retriever);
@@ -225,6 +226,7 @@ export class MedicineResearchService {
         503,
         'AI_DISABLED',
         'Gemini AI medicine research is currently disabled in server configuration.',
+        { category: 'INVALID_REQUEST', retryable: false, alreadyRetried: false, configError: true },
       );
     }
 
@@ -232,7 +234,13 @@ export class MedicineResearchService {
       throw new AppError(
         503,
         'AI_NOT_CONFIGURED',
-        'Gemini AI provider is not configured.',
+        'Gemini AI provider is not configured on the server.',
+        {
+          category: 'AUTHENTICATION_ERROR',
+          retryable: false,
+          alreadyRetried: false,
+          configError: true,
+        },
       );
     }
 
@@ -244,7 +252,12 @@ export class MedicineResearchService {
 
     // 1. Check persistent cache (unless explicitly bypassed)
     if (this.cacheStore && !input.bypassCache) {
-      const cached = await this.cacheStore.get(identity.cacheKey, identity, this.now());
+      const cached = await this.cacheStore.get(
+        identity.cacheKey,
+        identity,
+        this.now(),
+        MEDICINE_RESEARCH_PROMPT_VERSION,
+      );
       if (cached) {
         const durationMs = Math.max(0, this.now() - startedAt);
         this.log.info(
@@ -283,35 +296,30 @@ export class MedicineResearchService {
     }
 
     // 2. Single-flight deduplication for simultaneous identical canonical lookups
+    //    Uses decoupled per-caller abort isolation so one client disconnecting never aborts another caller.
     const inFlightKey = `${identity.cacheKey}|${this.useGeminiGoogleSearch ? 'gs' : 'reg'}`;
     if (!input.bypassCache) {
-      const existingInFlight = this.inFlightRequests.get(inFlightKey);
-      if (existingInFlight) {
-        this.log.info(
-          {
-            event: 'medicine_research.lookup.coalesced',
-            cacheKey: identity.cacheKey,
-            keyType: identity.keyType,
+      return this.singleFlight.run(
+        inFlightKey,
+        (sharedSignal) =>
+          this.executeFreshResearch(input, identity, startedAt, { signal: sharedSignal }),
+        {
+          signal: options?.signal,
+          onCoalesced: () => {
+            this.log.info(
+              {
+                event: 'medicine_research.lookup.coalesced',
+                cacheKey: identity.cacheKey,
+                keyType: identity.keyType,
+              },
+              'Coalescing concurrent identical medicine research request onto in-flight lookup',
+            );
           },
-          'Coalescing concurrent identical medicine research request onto in-flight lookup',
-        );
-        return existingInFlight;
-      }
+        },
+      );
     }
 
-    const executionPromise = this.executeFreshResearch(input, identity, startedAt, options).finally(
-      () => {
-        if (this.inFlightRequests.get(inFlightKey) === executionPromise) {
-          this.inFlightRequests.delete(inFlightKey);
-        }
-      },
-    );
-
-    if (!input.bypassCache) {
-      this.inFlightRequests.set(inFlightKey, executionPromise);
-    }
-
-    return executionPromise;
+    return this.executeFreshResearch(input, identity, startedAt, options);
   }
 
   private async executeFreshResearch(
@@ -414,7 +422,6 @@ export class MedicineResearchService {
         responseJsonSchema: GEMINI_MEDICINE_RESEARCH_JSON_SCHEMA,
         temperature: MEDICINE_RESEARCH_TEMPERATURE,
         maxOutputTokens: MEDICINE_RESEARCH_MAX_OUTPUT_TOKENS,
-        maxAttempts: 1, // Never auto-retry to protect free-tier quota
         signal: options?.signal,
       });
     } catch (error: unknown) {
@@ -424,13 +431,16 @@ export class MedicineResearchService {
             event: 'medicine_research.lookup.provider_failed',
             cacheKey: identity.cacheKey,
             code: error.code,
+            category: error.category,
             statusCode: error.statusCode,
             providerStatus: error.providerStatus,
+            attempts: error.attempts,
+            fallbackUsed: error.fallbackUsed,
             durationMs: this.now() - startedAt,
           },
           'Grounded medicine research failed at Gemini provider (not cached)',
         );
-        throw new AppError(error.statusCode, error.code, error.message);
+        throw new AppError(error.statusCode, error.code, error.message, error.toAppErrorDetails());
       }
       if (error instanceof AppError) {
         throw error;
@@ -439,6 +449,7 @@ export class MedicineResearchService {
         502,
         'AI_PROVIDER_ERROR',
         'Online medicine information research failed. Please enter medicine details manually.',
+        { category: 'UNKNOWN_ERROR', retryable: true, alreadyRetried: false },
       );
     }
 
@@ -449,7 +460,8 @@ export class MedicineResearchService {
       throw new AppError(
         502,
         'AI_INVALID_RESPONSE',
-        'Medicine information research returned malformed JSON.',
+        'Medicine information research returned malformed JSON. Please try again or enter details manually.',
+        { category: 'RESPONSE_VALIDATION_ERROR', retryable: true, alreadyRetried: false },
       );
     }
 
@@ -487,7 +499,8 @@ export class MedicineResearchService {
         throw new AppError(
           502,
           'AI_SCHEMA_VALIDATION_FAILED',
-          'Medicine information research response failed strict schema validation.',
+          'Medicine information research response failed strict schema validation. Please try again or enter details manually.',
+          { category: 'RESPONSE_VALIDATION_ERROR', retryable: true, alreadyRetried: false },
         );
       }
       rawResearch = legacyParsed.data;

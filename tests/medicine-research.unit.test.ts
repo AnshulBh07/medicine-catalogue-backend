@@ -315,9 +315,9 @@ describe('Feature B: Grounded Medicine Information Research', () => {
       'COMPOSITION_ONLY_MATCH',
     );
     expect(res.research.formProposals.recommendedAgeGroup).toBe('Adults and children over 12');
-    // Default free-tier mode does NOT send paid googleSearch tool
+    // Default free-tier mode does NOT send paid googleSearch tool and delegates transient retry policy to GeminiProviderService
     expect(generateContent.mock.calls[0]?.[0]?.tools).toBeUndefined();
-    expect(generateContent.mock.calls[0]?.[0]?.maxAttempts).toBe(1);
+    expect(generateContent.mock.calls[0]?.[0]?.maxAttempts).toBeUndefined();
 
     // Zero regulatory docs returned -> UNAVAILABLE without calling Gemini
     const emptyGen = vi.fn();
@@ -377,7 +377,7 @@ describe('Feature B: Grounded Medicine Information Research', () => {
     expect(response.research.groundedWithWebSearch).toBe(true);
     expect(generateContent).toHaveBeenCalledTimes(1);
     expect(generateContent.mock.calls[0]?.[0]?.tools).toEqual([{ googleSearch: {} }]);
-    expect(generateContent.mock.calls[0]?.[0]?.maxAttempts).toBe(1);
+    expect(generateContent.mock.calls[0]?.[0]?.maxAttempts).toBeUndefined();
 
     const employeeToken = await signAccessToken({
       userId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',

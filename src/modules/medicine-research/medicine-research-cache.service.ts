@@ -39,6 +39,7 @@ export interface MedicineResearchCacheStore {
     cacheKey: string,
     expectedIdentity: CanonicalResearchIdentity,
     nowMs?: number,
+    expectedPromptVersion?: string,
   ): Promise<CachedMedicineResearchRecord | null>;
   set(record: CachedMedicineResearchRecord): Promise<void>;
   delete(cacheKey: string): Promise<void>;
@@ -61,9 +62,11 @@ export const DEFAULT_RESEARCH_CACHE_FILE_PATH = path.join(
 export function isCachedRecordCompatibleWithIdentity(
   record: CachedMedicineResearchRecord,
   identity: CanonicalResearchIdentity,
+  expectedPromptVersion?: string,
 ): boolean {
   if (record.cacheKey !== identity.cacheKey) return false;
   if (record.cacheVersion !== identity.cacheVersion) return false;
+  if (expectedPromptVersion && record.promptVersion !== expectedPromptVersion) return false;
   if (record.dosageForm !== identity.dosageForm) return false;
   if (record.route !== identity.route) return false;
   if ((record.concentrationBasis ?? null) !== (identity.concentrationBasis ?? null)) return false;
@@ -129,6 +132,7 @@ export class FileBackedMedicineResearchCacheStore implements MedicineResearchCac
     cacheKey: string,
     expectedIdentity: CanonicalResearchIdentity,
     nowMs: number = Date.now(),
+    expectedPromptVersion?: string,
   ): Promise<CachedMedicineResearchRecord | null> {
     const envelope = await this.readEnvelope();
     const record = envelope.entries[cacheKey];
@@ -143,7 +147,7 @@ export class FileBackedMedicineResearchCacheStore implements MedicineResearchCac
       return null;
     }
 
-    if (!isCachedRecordCompatibleWithIdentity(record, expectedIdentity)) {
+    if (!isCachedRecordCompatibleWithIdentity(record, expectedIdentity, expectedPromptVersion)) {
       return null;
     }
 

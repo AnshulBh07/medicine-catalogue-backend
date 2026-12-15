@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { ContentListUnion, Part } from '@google/genai';
 import { Prisma } from '@prisma/client/index';
 import { parseSchemeQuantities } from '../../common/commercial.utils.js';
@@ -11,6 +12,7 @@ import {
   type GeminiGenerateContentResult,
   type GeminiProviderLogger,
 } from '../../services/ai/gemini.service.js';
+import { SingleFlightCoordinator } from '../../services/ai/single-flight.js';
 import { preprocessAssistedOcrImages } from '../ocr/ocr-image-preprocess.service.js';
 import {
   buildInvoiceFingerprint,
@@ -120,7 +122,22 @@ export function clearPurchaseInvoiceIdempotencyCache(): void {
 }
 
 function mapProviderErrorToAppError(error: GeminiProviderError): AppError {
-  return new AppError(error.statusCode, error.code, error.message);
+  return new AppError(error.statusCode, error.code, error.message, error.toAppErrorDetails());
+}
+
+function buildInvoiceExtractionSingleFlightKey(params: {
+  model: string;
+  promptVersion: string;
+  preprocessedImages: ReadonlyArray<{ base64Data: string; label?: string }>;
+}): string {
+  const hash = crypto.createHash('sha256');
+  hash.update(`inv-v1|${params.promptVersion}|${params.model}|`);
+  for (const img of params.preprocessedImages) {
+    hash.update(`img:${img.label ?? ''}:`);
+    hash.update(img.base64Data);
+    hash.update('|');
+  }
+  return hash.digest('hex').slice(0, 32);
 }
 
 function buildSchemeJson(
@@ -202,6 +219,11 @@ export class PurchaseInvoiceService {
   private readonly provider: PurchaseInvoiceAiProvider;
   private readonly log: GeminiProviderLogger;
   private readonly matcherStore?: InvoiceMatcherStore;
+  private readonly singleFlight = new SingleFlightCoordinator<{
+    model: string;
+    attempts: number;
+    validated: ValidatedInvoiceExtraction;
+  }>();
 
   constructor(dependencies?: PurchaseInvoiceServiceDependencies) {
     this.provider = dependencies?.provider ?? geminiProviderService;
@@ -226,6 +248,7 @@ export class PurchaseInvoiceService {
         503,
         'AI_DISABLED',
         'Gemini AI extraction is currently disabled in server configuration.',
+        { category: 'INVALID_REQUEST', retryable: false, alreadyRetried: false, configError: true },
       );
     }
 
@@ -233,7 +256,13 @@ export class PurchaseInvoiceService {
       throw new AppError(
         503,
         'AI_NOT_CONFIGURED',
-        'Gemini AI provider is not configured.',
+        'Gemini AI provider is not configured on the server.',
+        {
+          category: 'AUTHENTICATION_ERROR',
+          retryable: false,
+          alreadyRetried: false,
+          configError: true,
+        },
       );
     }
 
@@ -245,129 +274,182 @@ export class PurchaseInvoiceService {
       jpegQuality: PURCHASE_INVOICE_PREPROCESS_JPEG_QUALITY,
     });
 
-    // 2. Build multimodal prompt and parts
-    const userPrompt = buildPurchaseInvoiceUserPrompt({
-      images: preprocessedImages.map((img) => ({
-        index: img.index,
-        label: img.label,
-      })),
+    const singleFlightKey = buildInvoiceExtractionSingleFlightKey({
+      model: this.provider.getModel(),
+      promptVersion: PURCHASE_INVOICE_PROMPT_VERSION,
+      preprocessedImages,
     });
 
-    const parts: Part[] = [{ text: userPrompt }];
-    for (const img of preprocessedImages) {
-      parts.push({
-        inlineData: {
-          mimeType: img.mimeType,
-          data: img.base64Data,
-        },
-      });
-    }
+    // 2. Coalesce identical concurrent invoice extractions while isolating per-caller aborts
+    const extractionOutcome = await this.singleFlight.run(
+      singleFlightKey,
+      async (sharedSignal) => {
+        const userPrompt = buildPurchaseInvoiceUserPrompt({
+          images: preprocessedImages.map((img) => ({
+            index: img.index,
+            label: img.label,
+          })),
+        });
 
-    const contents: ContentListUnion = [{ role: 'user', parts }];
+        const parts: Part[] = [{ text: userPrompt }];
+        for (const img of preprocessedImages) {
+          parts.push({
+            inlineData: {
+              mimeType: img.mimeType,
+              data: img.base64Data,
+            },
+          });
+        }
 
-    this.log.info(
-      {
-        event: 'purchase_invoice.ai_extraction.started',
-        model: this.provider.getModel(),
-        promptVersion: PURCHASE_INVOICE_PROMPT_VERSION,
-        pagesProcessed: preprocessedImages.length,
-        totalProcessedImageBytes: preprocessedImages.reduce(
-          (sum, img) => sum + img.processedBytes,
-          0,
-        ),
-      },
-      'Starting Gemini purchase invoice extraction',
-    );
+        const contents: ContentListUnion = [{ role: 'user', parts }];
 
-    // 3. Call Gemini with strict structured output and maxAttempts=1 (no automatic quota-consuming retries)
-    let providerResult: GeminiGenerateContentResult;
-    try {
-      providerResult = await this.provider.generateContent({
-        contents,
-        systemInstruction: PURCHASE_INVOICE_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseJsonSchema: GEMINI_INVOICE_EXTRACTION_JSON_SCHEMA,
-        temperature: PURCHASE_INVOICE_TEMPERATURE,
-        maxOutputTokens: PURCHASE_INVOICE_MAX_OUTPUT_TOKENS,
-        maxAttempts: 1,
-        signal: options?.signal,
-      });
-    } catch (error: unknown) {
-      if (error instanceof GeminiProviderError) {
-        this.log.warn(
+        this.log.info(
           {
-            event: 'purchase_invoice.ai_extraction.provider_failed',
-            code: error.code,
-            statusCode: error.statusCode,
-            providerStatus: error.providerStatus,
-            durationMs: Date.now() - startedAt,
-          },
-          'Purchase invoice extraction failed at Gemini provider',
-        );
-        throw mapProviderErrorToAppError(error);
-      }
-      if (error instanceof AppError) {
-        throw error;
-      }
-      throw new AppError(
-        502,
-        'AI_PROVIDER_ERROR',
-        'Purchase invoice AI extraction failed. Please enter purchase details manually.',
-      );
-    }
-
-    // 4. Strict JSON parse
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(providerResult.text);
-    } catch {
-      throw new AppError(
-        502,
-        'AI_INVALID_RESPONSE',
-        'AI invoice extraction returned malformed JSON.',
-      );
-    }
-
-    if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
-      throw new AppError(
-        502,
-        'AI_INVALID_RESPONSE',
-        'AI invoice extraction returned an invalid JSON structure.',
-      );
-    }
-
-    // 5. Strict Zod schema validation (accepts compact Gemini wire format OR expanded format)
-    let rawInvoiceData: GeminiRawInvoiceResponse;
-    const compactResult = compactGeminiInvoiceResponseSchema.safeParse(parsedJson);
-    if (compactResult.success) {
-      rawInvoiceData = expandCompactInvoiceToRaw(compactResult.data);
-    } else {
-      const expandedResult = geminiRawInvoiceResponseSchema.safeParse(parsedJson);
-      if (!expandedResult.success) {
-        this.log.warn(
-          {
-            event: 'purchase_invoice.ai_extraction.schema_validation_failed',
-            issueCount: compactResult.error.issues.length,
-            invalidPaths: Array.from(
-              new Set(compactResult.error.issues.map((i) => String(i.path[0] ?? 'root'))),
+            event: 'purchase_invoice.ai_extraction.started',
+            model: this.provider.getModel(),
+            promptVersion: PURCHASE_INVOICE_PROMPT_VERSION,
+            pagesProcessed: preprocessedImages.length,
+            totalProcessedImageBytes: preprocessedImages.reduce(
+              (sum, img) => sum + img.processedBytes,
+              0,
             ),
           },
-          'Purchase invoice extraction failed strict Zod validation',
+          'Starting Gemini purchase invoice extraction',
         );
-        throw new AppError(
-          502,
-          'AI_SCHEMA_VALIDATION_FAILED',
-          'AI invoice extraction response failed strict schema validation.',
-        );
-      }
-      rawInvoiceData = expandedResult.data;
-    }
 
-    // 6. Deterministic invoice & commercial validation
-    const validated = validateInvoiceDeterministically(
-      rawInvoiceData,
-      preprocessedImages.length,
+        // 3. Call Gemini with strict structured output (transient backoff/fallback handled safely by provider)
+        let providerResult: GeminiGenerateContentResult;
+        try {
+          providerResult = await this.provider.generateContent({
+            contents,
+            systemInstruction: PURCHASE_INVOICE_SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+            responseJsonSchema: GEMINI_INVOICE_EXTRACTION_JSON_SCHEMA,
+            temperature: PURCHASE_INVOICE_TEMPERATURE,
+            maxOutputTokens: PURCHASE_INVOICE_MAX_OUTPUT_TOKENS,
+            signal: sharedSignal,
+          });
+        } catch (error: unknown) {
+          if (error instanceof GeminiProviderError) {
+            this.log.warn(
+              {
+                event: 'purchase_invoice.ai_extraction.provider_failed',
+                code: error.code,
+                category: error.category,
+                statusCode: error.statusCode,
+                providerStatus: error.providerStatus,
+                attempts: error.attempts,
+                fallbackUsed: error.fallbackUsed,
+                durationMs: Date.now() - startedAt,
+              },
+              'Purchase invoice extraction failed at Gemini provider',
+            );
+            throw mapProviderErrorToAppError(error);
+          }
+          if (error instanceof AppError) {
+            throw error;
+          }
+          throw new AppError(
+            502,
+            'AI_PROVIDER_ERROR',
+            'Purchase invoice AI extraction failed. Please enter purchase details manually.',
+            { category: 'UNKNOWN_ERROR', retryable: true, alreadyRetried: false },
+          );
+        }
+
+        // 4. Strict JSON parse
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(providerResult.text);
+        } catch {
+          throw new AppError(
+            502,
+            'AI_INVALID_RESPONSE',
+            'AI invoice extraction returned malformed JSON. Please try again or enter purchase details manually.',
+            { category: 'RESPONSE_VALIDATION_ERROR', retryable: true, alreadyRetried: false },
+          );
+        }
+
+        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+          throw new AppError(
+            502,
+            'AI_INVALID_RESPONSE',
+            'AI invoice extraction returned an invalid JSON structure. Please try again or enter purchase details manually.',
+            { category: 'RESPONSE_VALIDATION_ERROR', retryable: true, alreadyRetried: false },
+          );
+        }
+
+        // 5. Strict Zod schema validation (accepts compact Gemini wire format OR expanded format)
+        let rawInvoiceData: GeminiRawInvoiceResponse;
+        const compactResult = compactGeminiInvoiceResponseSchema.safeParse(parsedJson);
+        if (compactResult.success) {
+          rawInvoiceData = expandCompactInvoiceToRaw(compactResult.data);
+        } else {
+          const expandedResult = geminiRawInvoiceResponseSchema.safeParse(parsedJson);
+          if (!expandedResult.success) {
+            this.log.warn(
+              {
+                event: 'purchase_invoice.ai_extraction.schema_validation_failed',
+                issueCount: compactResult.error.issues.length,
+                invalidPaths: Array.from(
+                  new Set(compactResult.error.issues.map((i) => String(i.path[0] ?? 'root'))),
+                ),
+              },
+              'Purchase invoice extraction failed strict Zod validation',
+            );
+            throw new AppError(
+              502,
+              'AI_SCHEMA_VALIDATION_FAILED',
+              'AI invoice extraction response failed strict schema validation. Please try again or enter details manually.',
+              { category: 'RESPONSE_VALIDATION_ERROR', retryable: true, alreadyRetried: false },
+            );
+          }
+          rawInvoiceData = expandedResult.data;
+        }
+
+        // 6. Deterministic invoice & commercial validation
+        const validated = validateInvoiceDeterministically(
+          rawInvoiceData,
+          preprocessedImages.length,
+        );
+
+        this.log.info(
+          {
+            event: 'purchase_invoice.ai_extraction.succeeded',
+            model: providerResult.model,
+            ...(providerResult.fallbackUsed ? { fallbackUsed: true } : {}),
+            documentType: validated.documentClassification.documentType,
+            documentConfidence: validated.documentClassification.confidence,
+            pagesProcessed: preprocessedImages.length,
+            lineItemCount: validated.lineItems.length,
+            validationIssueCount: validated.validationIssues.length,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            totalTokenCount: providerResult.usageMetadata?.totalTokenCount,
+          },
+          'Gemini purchase invoice extraction completed',
+        );
+
+        return {
+          model: providerResult.model,
+          attempts: Math.max(1, providerResult.attempts),
+          validated,
+        };
+      },
+      {
+        signal: options?.signal,
+        onCoalesced: () => {
+          this.log.info(
+            {
+              event: 'purchase_invoice.ai_extraction.coalesced',
+              singleFlightKey,
+            },
+            'Coalescing concurrent identical purchase invoice extraction request',
+          );
+        },
+      },
     );
+
+    const validated = extractionOutcome.validated;
 
     // 7. Read-only matching against Distributor, Medicine, Batch, and duplicate invoice check
     // Skip catalogue auto-matching if document classification flagged a non-invoice document
@@ -384,29 +466,14 @@ export class PurchaseInvoiceService {
 
     const totalDurationMs = Math.max(0, Date.now() - startedAt);
 
-    this.log.info(
-      {
-        event: 'purchase_invoice.ai_extraction.succeeded',
-        model: providerResult.model,
-        documentType: validated.documentClassification.documentType,
-        documentConfidence: validated.documentClassification.confidence,
-        pagesProcessed: preprocessedImages.length,
-        lineItemCount: validated.lineItems.length,
-        validationIssueCount: validated.validationIssues.length,
-        durationMs: totalDurationMs,
-        totalTokenCount: providerResult.usageMetadata?.totalTokenCount,
-      },
-      'Gemini purchase invoice extraction completed',
-    );
-
     return {
       extractionMethod: 'AI_ASSISTED',
       provider: 'gemini',
-      model: providerResult.model,
+      model: extractionOutcome.model,
       promptVersion: PURCHASE_INVOICE_PROMPT_VERSION,
       pagesProcessed: preprocessedImages.length,
       durationMs: totalDurationMs,
-      attempts: providerResult.attempts,
+      attempts: extractionOutcome.attempts,
       documentClassification: validated.documentClassification,
       extraction: validated,
       catalogueMatch,

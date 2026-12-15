@@ -719,7 +719,7 @@ describe('Phase B: Gemini-Assisted Medicine Packaging Image Extraction', () => {
       });
       expect(mock429).toHaveBeenCalledTimes(1);
 
-      // 2. 503 error -> bounded single retry (2 total attempts)
+      // 2. 503 error -> bounded exponential retries (default 2 retries = 3 total attempts)
       const mock503Fail = vi.fn().mockRejectedValue({ status: 503, message: 'Service Unavailable' });
       const provider503Fail = new GeminiProviderService(
         { enabled: true, apiKey: FAKE_API_KEY, retryDelayMs: 0 },
@@ -736,7 +736,7 @@ describe('Phase B: Gemini-Assisted Medicine Packaging Image Extraction', () => {
         statusCode: 503,
         code: 'AI_MODEL_UNAVAILABLE',
       });
-      expect(mock503Fail).toHaveBeenCalledTimes(2);
+      expect(mock503Fail).toHaveBeenCalledTimes(3);
 
       // 2b. 503 transient -> succeeds on 2nd attempt
       const mock503Recover = vi
