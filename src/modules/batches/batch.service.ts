@@ -1,5 +1,6 @@
 import { Prisma, type Batch, type CommercialDetails, type Medicine, type User } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
+import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import type { CreateBatchInput, ListBatchesInput, UpdateBatchInput } from './batch.schemas.js';
@@ -206,39 +207,32 @@ export const createBatch = async (
           batchNumber: input.batchNumber,
           manufacturingDate: input.manufacturingDate ?? null,
           expiryDate: input.expiryDate,
+          ...(commData && userId
+            ? {
+                commercialDetails: {
+                  create: {
+                    purchaseRate: commData.purchaseRate ?? 0,
+                    mrp: commData.mrp,
+                    discountPercent: commData.discountPercent ?? 0,
+                    gstPercent: commData.gstPercent ?? 0,
+                    scheme:
+                      commData.scheme === undefined || commData.scheme === null
+                        ? Prisma.DbNull
+                        : (commData.scheme as Prisma.InputJsonValue),
+                    privateNotes: commData.privateNotes ?? null,
+                    updatedBy: userId,
+                  },
+                },
+              }
+            : {}),
         },
-        include: batchInclude,
+        include: getBatchInclude(isAdmin),
       })) as BatchRecord;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new AppError(409, 'DUPLICATE_BATCH_NUMBER', 'This batch number already exists for the medicine');
       }
       throw error;
-    }
-
-    if (commData && userId) {
-      await tx.commercialDetails.create({
-        data: {
-          batchId: createdBatch.id,
-          purchaseRate: commData.purchaseRate ?? 0,
-          mrp: commData.mrp,
-          discountPercent: commData.discountPercent ?? 0,
-          gstPercent: commData.gstPercent ?? 0,
-          scheme: commData.scheme === undefined || commData.scheme === null
-            ? Prisma.DbNull
-            : (commData.scheme as Prisma.InputJsonValue),
-          privateNotes: commData.privateNotes ?? null,
-          updatedBy: userId,
-        },
-      });
-
-      const refreshed = await tx.batch.findUnique({
-        where: { id: createdBatch.id },
-        include: batchInclude,
-      });
-      if (refreshed) {
-        createdBatch = refreshed as BatchRecord;
-      }
     }
 
     return toPublicBatch(createdBatch, isAdmin);
@@ -278,7 +272,7 @@ export const updateBatch = async (
     privateNotes: input.privateNotes,
   } : undefined);
 
-  return (db as unknown as typeof prisma).$transaction(async (tx) => {
+  const result = await (db as unknown as typeof prisma).$transaction(async (tx) => {
     let updatedBatch: BatchRecord;
     try {
       updatedBatch = (await tx.batch.update({
@@ -298,12 +292,10 @@ export const updateBatch = async (
     }
 
     if (commData && userId) {
-      const existingCommercial = await tx.commercialDetails.findUnique({
-        where: { batchId: id },
-      });
+      const existingCommercial = updatedBatch.commercialDetails ?? existing.commercialDetails ?? null;
 
       if (existingCommercial) {
-        await tx.commercialDetails.update({
+        const updatedComm = (await tx.commercialDetails.update({
           where: { batchId: id },
           data: {
             purchaseRate: commData.purchaseRate !== undefined ? commData.purchaseRate : existingCommercial.purchaseRate,
@@ -316,9 +308,13 @@ export const updateBatch = async (
             privateNotes: commData.privateNotes !== undefined ? commData.privateNotes : existingCommercial.privateNotes,
             updatedBy: userId,
           },
-        });
+          include: {
+            updatedByUser: { select: { id: true, name: true } },
+          },
+        })) as CommercialDetailsRecord;
+        updatedBatch = { ...updatedBatch, commercialDetails: updatedComm };
       } else if (commData.mrp !== undefined) {
-        await tx.commercialDetails.create({
+        const createdComm = (await tx.commercialDetails.create({
           data: {
             batchId: id,
             purchaseRate: commData.purchaseRate ?? 0,
@@ -331,7 +327,11 @@ export const updateBatch = async (
             privateNotes: commData.privateNotes ?? null,
             updatedBy: userId,
           },
-        });
+          include: {
+            updatedByUser: { select: { id: true, name: true } },
+          },
+        })) as CommercialDetailsRecord;
+        updatedBatch = { ...updatedBatch, commercialDetails: createdComm };
       } else {
         throw new AppError(
           400,
@@ -339,35 +339,29 @@ export const updateBatch = async (
           'MRP is required when creating initial commercial details for a batch',
         );
       }
-
-      const refreshed = await tx.batch.findUnique({
-        where: { id },
-        include: batchInclude,
-      });
-      if (refreshed) {
-        updatedBatch = refreshed as BatchRecord;
-      }
-    }
-
-    // If expiryDate changed, resolve stale expiry notifications so the new date can trigger legitimately
-    if (
-      input.expiryDate !== undefined &&
-      input.expiryDate.getTime() !== existing.expiryDate.getTime()
-    ) {
-      try {
-        await NotificationService.resolveOrSupersede(
-          'MEDICINE_BATCH',
-          id,
-          ['MEDICINE_EXPIRED', 'MEDICINE_EXPIRING_SOON'],
-          tx,
-        );
-      } catch {
-        // Non-blocking notification resolution
-      }
     }
 
     return toPublicBatch(updatedBatch, isAdmin);
   });
+
+  // After commit: if expiryDate changed, resolve stale expiry notifications outside the write transaction
+  if (
+    input.expiryDate !== undefined &&
+    input.expiryDate.getTime() !== existing.expiryDate.getTime()
+  ) {
+    try {
+      await NotificationService.resolveOrSupersede(
+        'MEDICINE_BATCH',
+        id,
+        ['MEDICINE_EXPIRED', 'MEDICINE_EXPIRING_SOON'],
+        db,
+      );
+    } catch (notifErr) {
+      logger.warn({ err: notifErr, batchId: id }, 'Failed to resolve stale expiry notifications after batch update');
+    }
+  }
+
+  return result;
 };
 
 export const deleteBatch = async (

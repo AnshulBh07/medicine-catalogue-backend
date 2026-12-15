@@ -1,5 +1,6 @@
 import { Prisma, type MR, type Medicine, type Manufacturer } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
+import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
 import type { PublicMedicine } from '../medicines/medicine.service.js';
@@ -221,7 +222,12 @@ export const createMr = async (
       if (uniqueIds.length > 0) {
         const existingMedicines = await tx.medicine.findMany({
           where: { id: { in: uniqueIds } },
-          include: { mr: { select: { id: true, name: true } } },
+          select: {
+            id: true,
+            name: true,
+            mrId: true,
+            mr: { select: { id: true, name: true } },
+          },
         });
 
         if (existingMedicines.length !== uniqueIds.length) {
@@ -300,8 +306,8 @@ export const createMr = async (
           metadata: { mrId: publicMr.id, mrName: publicMr.name, company: publicMr.company },
         },
       );
-    } catch {
-      // Non-blocking notification
+    } catch (notifErr) {
+      logger.warn({ err: notifErr, mrId: publicMr.id }, 'Failed to emit MR_CREATED notification');
     }
 
     return publicMr;
@@ -350,8 +356,8 @@ export const updateMr = async (
           metadata: { mrId: publicMr.id, mrName: publicMr.name, company: publicMr.company },
         },
       );
-    } catch {
-      // Non-blocking notification
+    } catch (notifErr) {
+      logger.warn({ err: notifErr, mrId: publicMr.id }, 'Failed to emit MR_CREATED notification');
     }
 
     return publicMr;
@@ -399,28 +405,32 @@ export const getMrMedicines = async (
   mrId: string,
   includeInactive: boolean = false,
 ): Promise<{ medicines: PublicMedicine[]; count: number }> => {
-  const mr = await prisma.mR.findUnique({ where: { id: mrId } });
-  if (!mr || (!includeInactive && !mr.active)) throw mrNotFound();
-
-  const medicines = await prisma.medicine.findMany({
-    where: {
-      mrId,
-      ...(includeInactive ? {} : { active: true }),
-    },
-    include: {
-      composition: { select: { id: true, displayText: true } },
-      manufacturer: { select: { id: true, name: true } },
-      mr: { select: { id: true, name: true, company: true, phone: true } },
-      batches: {
-        orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
-        take: 1,
-        include: {
-          commercialDetails: { select: { mrp: true } },
+  const [mr, medicines] = await Promise.all([
+    prisma.mR.findUnique({
+      where: { id: mrId },
+      select: { id: true, active: true },
+    }),
+    prisma.medicine.findMany({
+      where: {
+        mrId,
+        ...(includeInactive ? {} : { active: true }),
+      },
+      include: {
+        composition: { select: { id: true, displayText: true } },
+        manufacturer: { select: { id: true, name: true } },
+        mr: { select: { id: true, name: true, company: true, phone: true } },
+        batches: {
+          orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
+          take: 1,
+          include: {
+            commercialDetails: { select: { mrp: true } },
+          },
         },
       },
-    },
-    orderBy: { name: 'asc' },
-  });
+      orderBy: { name: 'asc' },
+    }),
+  ]);
+  if (!mr || (!includeInactive && !mr.active)) throw mrNotFound();
 
   const publicMedicines: PublicMedicine[] = medicines.map((m) => ({
     id: m.id,
@@ -469,7 +479,12 @@ export const assignMrMedicines = async (
     if (uniqueIds.length > 0) {
       const existingMedicines = await tx.medicine.findMany({
         where: { id: { in: uniqueIds } },
-        include: { mr: { select: { id: true, name: true } } },
+        select: {
+          id: true,
+          name: true,
+          mrId: true,
+          mr: { select: { id: true, name: true } },
+        },
       });
 
       if (existingMedicines.length !== uniqueIds.length) {

@@ -90,6 +90,24 @@ export const listManufacturers = async (
       : {}),
   };
 
+  const sortBy = input.sortBy || 'name_asc';
+  const dbOrderBy: Prisma.ManufacturerOrderByWithRelationInput | undefined =
+    sortBy === 'name_desc'
+      ? { name: 'desc' }
+      : sortBy === 'newest' || sortBy === 'createdAt'
+        ? { createdAt: 'desc' }
+        : sortBy === 'oldest'
+          ? { createdAt: 'asc' }
+          : sortBy === 'name_asc'
+            ? { name: 'asc' }
+            : undefined;
+
+  const canApplyDbTake =
+    input.limit !== undefined &&
+    input.hasMedicines !== 'true' &&
+    input.hasMedicines !== 'false' &&
+    dbOrderBy !== undefined;
+
   const manufacturers = await db.manufacturer.findMany({
     where,
     include: {
@@ -97,7 +115,8 @@ export const listManufacturers = async (
         select: { medicines: true },
       },
     },
-    orderBy: { name: 'asc' },
+    orderBy: dbOrderBy ?? { name: 'asc' },
+    ...(canApplyDbTake ? { take: input.limit } : {}),
   });
 
   let filtered = manufacturers;
@@ -107,7 +126,6 @@ export const listManufacturers = async (
     filtered = filtered.filter((m) => m._count.medicines === 0);
   }
 
-  const sortBy = input.sortBy || 'name_asc';
   filtered.sort((a, b) => {
     switch (sortBy) {
       case 'name_desc':
@@ -127,7 +145,9 @@ export const listManufacturers = async (
     }
   });
 
-  return filtered.map(toPublicManufacturer);
+  const sliced =
+    input.limit !== undefined && !canApplyDbTake ? filtered.slice(0, input.limit) : filtered;
+  return sliced.map(toPublicManufacturer);
 };
 
 export const getManufacturer = async (

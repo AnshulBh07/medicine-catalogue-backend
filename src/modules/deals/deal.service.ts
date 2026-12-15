@@ -180,10 +180,27 @@ export const createDeal = async (
 ): Promise<{ deal: PublicDeal; warning?: string }> => {
   assertValidDealSchemeLength(input.agreedScheme);
 
-  const medicine = await db.medicine.findUnique({
-    where: { id: input.medicineId },
-    select: { id: true, name: true, active: true },
-  });
+  const [medicine, mr, existingPending] = await Promise.all([
+    db.medicine.findUnique({
+      where: { id: input.medicineId },
+      select: { id: true, name: true, active: true },
+    }),
+    db.mR.findUnique({
+      where: { id: input.mrId },
+      select: { id: true, name: true, phone: true, company: true, active: true },
+    }),
+    typeof db.deal?.findFirst === 'function'
+      ? db.deal.findFirst({
+          where: {
+            medicineId: input.medicineId,
+            mrId: input.mrId,
+            status: 'PENDING',
+          },
+          select: { id: true, dealDate: true },
+        })
+      : Promise.resolve(null),
+  ]);
+
   if (!medicine) {
     throw new AppError(404, 'NOT_FOUND', 'Medicine not found');
   }
@@ -191,25 +208,12 @@ export const createDeal = async (
     throw new AppError(409, 'INACTIVE_MEDICINE', 'Cannot create a deal for an inactive medicine');
   }
 
-  const mr = await db.mR.findUnique({
-    where: { id: input.mrId },
-    select: { id: true, name: true, phone: true, company: true, active: true },
-  });
   if (!mr) {
     throw new AppError(404, 'NOT_FOUND', 'Medical representative not found');
   }
   if (!mr.active) {
     throw new AppError(409, 'INACTIVE_MR', 'Cannot create a deal with an inactive medical representative');
   }
-
-  const existingPending = await db.deal.findFirst({
-    where: {
-      medicineId: input.medicineId,
-      mrId: input.mrId,
-      status: 'PENDING',
-    },
-    select: { id: true, dealDate: true },
-  });
 
   const effectivePhoneSnapshot =
     input.mrPhoneSnapshot !== undefined
@@ -456,33 +460,43 @@ export const updateDeal = async (
     assertValidDealStatusTransition(existing.status, input.status);
   }
 
-  if (input.medicineId && input.medicineId !== existing.medicineId) {
-    const medicine = await db.medicine.findUnique({
-      where: { id: input.medicineId },
-      select: { id: true, active: true },
-    });
-    if (!medicine) {
+  const needMedicineCheck = Boolean(input.medicineId && input.medicineId !== existing.medicineId);
+  const needMrCheck = Boolean(input.mrId && input.mrId !== existing.mrId);
+
+  const [checkedMedicine, checkedMr] = await Promise.all([
+    needMedicineCheck
+      ? db.medicine.findUnique({
+          where: { id: input.medicineId! },
+          select: { id: true, active: true },
+        })
+      : Promise.resolve(undefined),
+    needMrCheck
+      ? db.mR.findUnique({
+          where: { id: input.mrId! },
+          select: { id: true, active: true, phone: true },
+        })
+      : Promise.resolve(undefined),
+  ]);
+
+  if (needMedicineCheck) {
+    if (!checkedMedicine) {
       throw new AppError(404, 'NOT_FOUND', 'Medicine not found');
     }
-    if (!medicine.active) {
+    if (!checkedMedicine.active) {
       throw new AppError(409, 'INACTIVE_MEDICINE', 'Cannot assign an inactive medicine to a deal');
     }
   }
 
   let nextPhoneSnapshot: string | null | undefined = input.mrPhoneSnapshot;
-  if (input.mrId && input.mrId !== existing.mrId) {
-    const mr = await db.mR.findUnique({
-      where: { id: input.mrId },
-      select: { id: true, active: true, phone: true },
-    });
-    if (!mr) {
+  if (needMrCheck) {
+    if (!checkedMr) {
       throw new AppError(404, 'NOT_FOUND', 'Medical representative not found');
     }
-    if (!mr.active) {
+    if (!checkedMr.active) {
       throw new AppError(409, 'INACTIVE_MR', 'Cannot assign an inactive medical representative to a deal');
     }
     if (nextPhoneSnapshot === undefined) {
-      nextPhoneSnapshot = mr.phone ?? null;
+      nextPhoneSnapshot = checkedMr.phone ?? null;
     }
   }
 
@@ -539,53 +553,47 @@ export const updateDeal = async (
 
   if (isStatusChanged) {
     try {
-      await NotificationService.resolveOrSupersede('MEDICINE_DEAL', updated.id, ['DEAL_INACTIVE_30_DAYS'], db);
+      const notifPayload =
+        updated.status === 'RECEIVED'
+          ? {
+              type: 'DEAL_RECEIVED' as const,
+              priority: 'UPDATE' as const,
+              title: 'Deal received',
+              message: `${updated.medicine.name} deal has been marked as received.`,
+              entityType: 'MEDICINE_DEAL',
+              entityId: updated.id,
+              dedupeKey: `DEAL_RECEIVED:${updated.id}:${updated.statusUpdatedAt.getTime()}`,
+              metadata: {
+                dealId: updated.id,
+                medicineId: updated.medicineId,
+                medicineName: updated.medicine.name,
+                mrId: updated.mrId,
+                mrName: updated.mr.name,
+                status: updated.status,
+              },
+            }
+          : {
+              type: 'DEAL_STATUS_CHANGED' as const,
+              priority: 'UPDATE' as const,
+              title: 'Deal status updated',
+              message: `${updated.medicine.name} deal status was changed.`,
+              entityType: 'MEDICINE_DEAL',
+              entityId: updated.id,
+              dedupeKey: `DEAL_STATUS_CHANGED:${updated.id}:${updated.status}:${updated.statusUpdatedAt.getTime()}`,
+              metadata: {
+                dealId: updated.id,
+                medicineId: updated.medicineId,
+                medicineName: updated.medicine.name,
+                mrId: updated.mrId,
+                mrName: updated.mr.name,
+                status: updated.status,
+              },
+            };
 
-      if (updated.status === 'RECEIVED') {
-        await NotificationService.createForRole(
-          'ADMIN',
-          {
-            type: 'DEAL_RECEIVED',
-            priority: 'UPDATE',
-            title: 'Deal received',
-            message: `${updated.medicine.name} deal has been marked as received.`,
-            entityType: 'MEDICINE_DEAL',
-            entityId: updated.id,
-            dedupeKey: `DEAL_RECEIVED:${updated.id}:${updated.statusUpdatedAt.getTime()}`,
-            metadata: {
-              dealId: updated.id,
-              medicineId: updated.medicineId,
-              medicineName: updated.medicine.name,
-              mrId: updated.mrId,
-              mrName: updated.mr.name,
-              status: updated.status,
-            },
-          },
-          { db },
-        );
-      } else {
-        await NotificationService.createForRole(
-          'ADMIN',
-          {
-            type: 'DEAL_STATUS_CHANGED',
-            priority: 'UPDATE',
-            title: 'Deal status updated',
-            message: `${updated.medicine.name} deal status was changed.`,
-            entityType: 'MEDICINE_DEAL',
-            entityId: updated.id,
-            dedupeKey: `DEAL_STATUS_CHANGED:${updated.id}:${updated.status}:${updated.statusUpdatedAt.getTime()}`,
-            metadata: {
-              dealId: updated.id,
-              medicineId: updated.medicineId,
-              medicineName: updated.medicine.name,
-              mrId: updated.mrId,
-              mrName: updated.mr.name,
-              status: updated.status,
-            },
-          },
-          { db },
-        );
-      }
+      await Promise.all([
+        NotificationService.resolveOrSupersede('MEDICINE_DEAL', updated.id, ['DEAL_INACTIVE_30_DAYS'], db),
+        NotificationService.createForRole('ADMIN', notifPayload, { db }),
+      ]);
     } catch (err) {
       logger.warn({ err, dealId: updated.id }, 'Failed to emit deal update notification');
     }
@@ -651,53 +659,47 @@ export const updateDealStatus = async (
 
   if (isStatusChanged) {
     try {
-      await NotificationService.resolveOrSupersede('MEDICINE_DEAL', updated.id, ['DEAL_INACTIVE_30_DAYS'], db);
+      const notifPayload =
+        updated.status === 'RECEIVED'
+          ? {
+              type: 'DEAL_RECEIVED' as const,
+              priority: 'UPDATE' as const,
+              title: 'Deal received',
+              message: `${updated.medicine.name} deal has been marked as received.`,
+              entityType: 'MEDICINE_DEAL',
+              entityId: updated.id,
+              dedupeKey: `DEAL_RECEIVED:${updated.id}:${updated.statusUpdatedAt.getTime()}`,
+              metadata: {
+                dealId: updated.id,
+                medicineId: updated.medicineId,
+                medicineName: updated.medicine.name,
+                mrId: updated.mrId,
+                mrName: updated.mr.name,
+                status: updated.status,
+              },
+            }
+          : {
+              type: 'DEAL_STATUS_CHANGED' as const,
+              priority: 'UPDATE' as const,
+              title: 'Deal status updated',
+              message: `${updated.medicine.name} deal status was changed.`,
+              entityType: 'MEDICINE_DEAL',
+              entityId: updated.id,
+              dedupeKey: `DEAL_STATUS_CHANGED:${updated.id}:${updated.status}:${updated.statusUpdatedAt.getTime()}`,
+              metadata: {
+                dealId: updated.id,
+                medicineId: updated.medicineId,
+                medicineName: updated.medicine.name,
+                mrId: updated.mrId,
+                mrName: updated.mr.name,
+                status: updated.status,
+              },
+            };
 
-      if (updated.status === 'RECEIVED') {
-        await NotificationService.createForRole(
-          'ADMIN',
-          {
-            type: 'DEAL_RECEIVED',
-            priority: 'UPDATE',
-            title: 'Deal received',
-            message: `${updated.medicine.name} deal has been marked as received.`,
-            entityType: 'MEDICINE_DEAL',
-            entityId: updated.id,
-            dedupeKey: `DEAL_RECEIVED:${updated.id}:${updated.statusUpdatedAt.getTime()}`,
-            metadata: {
-              dealId: updated.id,
-              medicineId: updated.medicineId,
-              medicineName: updated.medicine.name,
-              mrId: updated.mrId,
-              mrName: updated.mr.name,
-              status: updated.status,
-            },
-          },
-          { db },
-        );
-      } else {
-        await NotificationService.createForRole(
-          'ADMIN',
-          {
-            type: 'DEAL_STATUS_CHANGED',
-            priority: 'UPDATE',
-            title: 'Deal status updated',
-            message: `${updated.medicine.name} deal status was changed.`,
-            entityType: 'MEDICINE_DEAL',
-            entityId: updated.id,
-            dedupeKey: `DEAL_STATUS_CHANGED:${updated.id}:${updated.status}:${updated.statusUpdatedAt.getTime()}`,
-            metadata: {
-              dealId: updated.id,
-              medicineId: updated.medicineId,
-              medicineName: updated.medicine.name,
-              mrId: updated.mrId,
-              mrName: updated.mr.name,
-              status: updated.status,
-            },
-          },
-          { db },
-        );
-      }
+      await Promise.all([
+        NotificationService.resolveOrSupersede('MEDICINE_DEAL', updated.id, ['DEAL_INACTIVE_30_DAYS'], db),
+        NotificationService.createForRole('ADMIN', notifPayload, { db }),
+      ]);
     } catch (err) {
       logger.warn({ err, dealId: updated.id }, 'Failed to emit deal status notification');
     }

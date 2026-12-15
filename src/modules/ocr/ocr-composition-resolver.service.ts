@@ -331,6 +331,8 @@ export async function resolveExtractedComposition(
   options?: {
     store?: CompositionResolverStore;
     skipCatalogueLookup?: boolean;
+    /** Skip full Composition table join when caller only needs Salt resolution (e.g. medicine research identity). */
+    skipCompositionLookup?: boolean;
   },
 ): Promise<ResolvedCompositionProposal> {
   if (!ingredients || ingredients.length === 0) {
@@ -356,26 +358,28 @@ export async function resolveExtractedComposition(
   if (!options?.skipCatalogueLookup) {
     const db = options?.store ?? (prisma as unknown as CompositionResolverStore);
     try {
-      [activeSalts, activeCompositions] = await Promise.all([
-        db.salt.findMany({
-          where: { active: true },
-          select: { id: true, name: true, active: true },
-        }),
-        db.composition.findMany({
-          where: { active: true },
-          include: {
-            compositionSaltLinks: {
-              include: {
-                compositionSalt: {
-                  include: {
-                    salt: { select: { id: true, name: true, active: true } },
+      const saltsPromise = db.salt.findMany({
+        where: { active: true },
+        select: { id: true, name: true, active: true },
+      });
+      const compositionsPromise = options?.skipCompositionLookup
+        ? Promise.resolve<CompositionResolverCompositionRecord[]>([])
+        : db.composition.findMany({
+            where: { active: true },
+            include: {
+              compositionSaltLinks: {
+                include: {
+                  compositionSalt: {
+                    include: {
+                      salt: { select: { id: true, name: true, active: true } },
+                    },
                   },
                 },
               },
             },
-          },
-        }),
-      ]);
+          });
+
+      [activeSalts, activeCompositions] = await Promise.all([saltsPromise, compositionsPromise]);
       catalogueLookupPerformed = true;
     } catch {
       // Graceful degradation when DB is unavailable (e.g. isolated unit tests)

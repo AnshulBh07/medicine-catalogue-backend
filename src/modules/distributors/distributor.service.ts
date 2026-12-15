@@ -62,28 +62,33 @@ export const createDistributor = async (
   input: CreateDistributorInput,
   db = prisma,
 ): Promise<PublicDistributor> => {
-  if (input.gstin) {
-    const existingByGstin = await db.distributor.findFirst({
+  const [existingByGstin, existingByName] = await Promise.all([
+    input.gstin
+      ? db.distributor.findFirst({
+          where: {
+            gstin: { equals: input.gstin, mode: 'insensitive' },
+            active: true,
+          },
+          select: { id: true, name: true },
+        })
+      : Promise.resolve(null),
+    db.distributor.findFirst({
       where: {
-        gstin: { equals: input.gstin, mode: 'insensitive' },
+        name: { equals: input.name, mode: 'insensitive' },
         active: true,
       },
-    });
-    if (existingByGstin) {
-      throw new AppError(
-        409,
-        'DUPLICATE_DISTRIBUTOR_GSTIN',
-        `An active distributor with GSTIN "${input.gstin}" already exists (${existingByGstin.name}).`,
-      );
-    }
+      select: { id: true, name: true },
+    }),
+  ]);
+
+  if (existingByGstin) {
+    throw new AppError(
+      409,
+      'DUPLICATE_DISTRIBUTOR_GSTIN',
+      `An active distributor with GSTIN "${input.gstin}" already exists (${existingByGstin.name}).`,
+    );
   }
 
-  const existingByName = await db.distributor.findFirst({
-    where: {
-      name: { equals: input.name, mode: 'insensitive' },
-      active: true,
-    },
-  });
   if (existingByName) {
     throw new AppError(
       409,

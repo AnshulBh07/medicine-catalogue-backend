@@ -3,6 +3,7 @@ import { AppError } from '../../common/errors/app-error.js';
 import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { formatCompositionDisplayText } from '../compositions/composition.utils.js';
+import { bulkUpdateCompositionDisplayTexts } from '../compositions/composition-resolution.service.js';
 import type { CreateSaltInput, ListSaltsInput, UpdateSaltInput } from './salt.schemas.js';
 
 export type PublicSalt = Pick<Salt, 'id' | 'name' | 'description' | 'active' | 'createdAt' | 'updatedAt'> & {
@@ -364,18 +365,7 @@ export const updateSalt = async (
           }
         }
 
-        const CHUNK_SIZE = 20;
-        for (let i = 0; i < updatesToRun.length; i += CHUNK_SIZE) {
-          const chunk = updatesToRun.slice(i, i + CHUNK_SIZE);
-          await Promise.all(
-            chunk.map((u) =>
-              tx.composition.update({
-                where: { id: u.id },
-                data: { displayText: u.displayText },
-              }),
-            ),
-          );
-        }
+        await bulkUpdateCompositionDisplayTexts(tx, updatesToRun);
       }
 
       logger.info(
@@ -400,13 +390,16 @@ export const deleteSalt = async (
   return (db as unknown as typeof prisma).$transaction(async (tx) => {
     const existing = await tx.salt.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        name: true,
         compositionSalts: {
-          include: {
+          select: {
             compositionLinks: {
-              include: {
+              select: {
+                compositionId: true,
                 composition: {
-                  include: {
+                  select: {
                     _count: { select: { medicines: true } },
                   },
                 },

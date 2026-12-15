@@ -433,6 +433,11 @@ export async function extractPurchaseInvoice(
   });
 }
 
+const PURCHASE_INVOICE_CONFIRM_TX_OPTIONS = {
+  maxWait: 5_000,
+  timeout: 15_000,
+} as const;
+
 /**
  * Persists a pharmacist-confirmed purchase invoice atomically through the existing
  * Batch + CommercialDetails schema. Never runs during extraction or review.
@@ -449,6 +454,25 @@ export async function confirmPurchaseInvoice(
       return cached.response;
     }
   }
+
+  // Pre-parse and validate all line-item dates before opening a DB transaction
+  const parsedLines = input.lineItems.map((line) => {
+    const batchNumber = line.batchNumber.trim();
+    const expiryDate = new Date(`${line.expiryDate}T00:00:00.000Z`);
+    const manufacturingDate = line.manufacturingDate
+      ? new Date(`${line.manufacturingDate}T00:00:00.000Z`)
+      : null;
+
+    if (manufacturingDate && expiryDate <= manufacturingDate) {
+      throw new AppError(
+        400,
+        'INVALID_DATES',
+        `Expiry date must be after manufacturing date for batch "${batchNumber}".`,
+      );
+    }
+
+    return { line, batchNumber, expiryDate, manufacturingDate };
+  });
 
   const fingerprint = buildInvoiceFingerprint(
     input.distributorGstin ?? input.distributorName,
@@ -498,78 +522,220 @@ export async function confirmPurchaseInvoice(
       }
     }
 
-    // 3. Persist each confirmed line item through existing Batch + CommercialDetails
-    const results: ConfirmedInvoiceLineOutcome[] = [];
+    // 3. Bulk-fetch all referenced medicines and existing batches in O(1) queries
+    const canBulkRead =
+      typeof tx.medicine?.findMany === 'function' &&
+      typeof tx.batch?.findMany === 'function';
+
+    const medicineMap = new Map<string, { id: string; name: string; active: boolean }>();
+    const existingBatchMap = new Map<
+      string,
+      {
+        id: string;
+        medicineId: string;
+        batchNumber: string;
+        commercialDetails: { privateNotes: string | null } | null;
+      }
+    >();
+    const batchPairKey = (medicineId: string, batchNumber: string): string =>
+      `${medicineId}\u0000${batchNumber}`;
+
+    if (canBulkRead) {
+      const uniqueMedicineIds = Array.from(new Set(parsedLines.map((p) => p.line.medicineId)));
+      const medicines = await tx.medicine.findMany({
+        where: { id: { in: uniqueMedicineIds } },
+        select: { id: true, name: true, active: true },
+      });
+      for (const m of medicines) {
+        medicineMap.set(m.id, m);
+      }
+
+      // Validate all medicines exist and are active in original line order
+      for (const { line } of parsedLines) {
+        const medicine = medicineMap.get(line.medicineId);
+        if (!medicine) {
+          throw new AppError(
+            404,
+            'MEDICINE_NOT_FOUND',
+            `Medicine ID "${line.medicineId}" was not found.`,
+          );
+        }
+        if (!medicine.active) {
+          throw new AppError(
+            409,
+            'INACTIVE_MEDICINE',
+            `Medicine "${medicine.name}" is inactive and cannot receive purchase batches.`,
+          );
+        }
+      }
+
+      const uniquePairsMap = new Map<string, { medicineId: string; batchNumber: string }>();
+      for (const { line, batchNumber } of parsedLines) {
+        const key = batchPairKey(line.medicineId, batchNumber);
+        if (!uniquePairsMap.has(key)) {
+          uniquePairsMap.set(key, { medicineId: line.medicineId, batchNumber });
+        }
+      }
+
+      const existingBatches = await tx.batch.findMany({
+        where: {
+          OR: Array.from(uniquePairsMap.values()),
+        },
+        select: {
+          id: true,
+          medicineId: true,
+          batchNumber: true,
+          commercialDetails: {
+            select: { privateNotes: true },
+          },
+        },
+      });
+      for (const b of existingBatches) {
+        existingBatchMap.set(batchPairKey(b.medicineId, b.batchNumber), b);
+      }
+    }
+
+    // Check if any (medicineId, batchNumber) pair appears more than once in the same invoice payload
+    const pairOccurrences = new Map<string, number>();
+    for (const { line, batchNumber } of parsedLines) {
+      const key = batchPairKey(line.medicineId, batchNumber);
+      pairOccurrences.set(key, (pairOccurrences.get(key) ?? 0) + 1);
+    }
+    const hasIntraInvoiceDuplicatePairs = Array.from(pairOccurrences.values()).some((c) => c > 1);
+
+    const batchDelegate = tx.batch as typeof tx.batch & {
+      createManyAndReturn?: (args: {
+        data: Array<{
+          medicineId: string;
+          batchNumber: string;
+          manufacturingDate: Date | null;
+          expiryDate: Date;
+        }>;
+        select: { id: true; medicineId: true; batchNumber: true };
+      }) => Promise<Array<{ id: string; medicineId: string; batchNumber: string }>>;
+    };
+
+    const canBulkCreate =
+      canBulkRead &&
+      !hasIntraInvoiceDuplicatePairs &&
+      typeof batchDelegate.createManyAndReturn === 'function' &&
+      typeof tx.commercialDetails?.createMany === 'function';
+
+    const results: ConfirmedInvoiceLineOutcome[] = new Array(parsedLines.length);
     let createdCount = 0;
     let updatedCount = 0;
     let skippedCount = 0;
 
-    for (const line of input.lineItems) {
-      const medicine = await tx.medicine.findUnique({
-        where: { id: line.medicineId },
-        select: { id: true, name: true, active: true },
-      });
-      if (!medicine) {
-        throw new AppError(
-          404,
-          'MEDICINE_NOT_FOUND',
-          `Medicine ID "${line.medicineId}" was not found.`,
-        );
-      }
-      if (!medicine.active) {
-        throw new AppError(
-          409,
-          'INACTIVE_MEDICINE',
-          `Medicine "${medicine.name}" is inactive and cannot receive purchase batches.`,
-        );
+    if (canBulkCreate) {
+      // Pre-validate all existing batch actions BEFORE performing any writes
+      const linesToCreate: Array<{
+        index: number;
+        medicine: { id: string; name: string; active: boolean };
+        parsed: (typeof parsedLines)[number];
+      }> = [];
+      const linesToUpdate: Array<{
+        index: number;
+        medicine: { id: string; name: string; active: boolean };
+        existingBatch: NonNullable<ReturnType<typeof existingBatchMap.get>>;
+        parsed: (typeof parsedLines)[number];
+      }> = [];
+
+      for (let i = 0; i < parsedLines.length; i++) {
+        const parsed = parsedLines[i]!;
+        const { line, batchNumber } = parsed;
+        const medicine = medicineMap.get(line.medicineId)!;
+        const existingBatch = existingBatchMap.get(batchPairKey(medicine.id, batchNumber));
+
+        if (existingBatch) {
+          if (line.existingBatchAction === 'SKIP') {
+            skippedCount += 1;
+            results[i] = {
+              medicineId: medicine.id,
+              medicineName: medicine.name,
+              batchId: existingBatch.id,
+              batchNumber,
+              action: 'SKIPPED',
+            };
+          } else if (line.existingBatchAction !== 'UPDATE_EXISTING') {
+            throw new AppError(
+              409,
+              'DUPLICATE_BATCH_NUMBER',
+              `Batch "${batchNumber}" already exists for "${medicine.name}". Explicitly choose Update Existing Batch or Skip during review to avoid silent overwrites.`,
+            );
+          } else {
+            linesToUpdate.push({ index: i, medicine, existingBatch, parsed });
+          }
+        } else {
+          linesToCreate.push({ index: i, medicine, parsed });
+        }
       }
 
-      const batchNumber = line.batchNumber.trim();
-      const expiryDate = new Date(`${line.expiryDate}T00:00:00.000Z`);
-      const manufacturingDate = line.manufacturingDate
-        ? new Date(`${line.manufacturingDate}T00:00:00.000Z`)
-        : null;
-
-      if (manufacturingDate && expiryDate <= manufacturingDate) {
-        throw new AppError(
-          400,
-          'INVALID_DATES',
-          `Expiry date must be after manufacturing date for batch "${batchNumber}".`,
-        );
-      }
-
-      const existingBatch = await tx.batch.findUnique({
-        where: {
-          medicineId_batchNumber: {
+      // Bulk-create all new batches + their commercial details in 2 SQL statements total
+      if (linesToCreate.length > 0) {
+        const createdBatches = await batchDelegate.createManyAndReturn!({
+          data: linesToCreate.map(({ medicine, parsed }) => ({
             medicineId: medicine.id,
-            batchNumber,
-          },
-        },
-        include: { commercialDetails: true },
-      });
+            batchNumber: parsed.batchNumber,
+            manufacturingDate: parsed.manufacturingDate,
+            expiryDate: parsed.expiryDate,
+          })),
+          select: { id: true, medicineId: true, batchNumber: true },
+        });
 
-      const schemeJson = buildSchemeJson(line.scheme, line.quantity, line.freeQuantity);
+        const createdIdByPair = new Map<string, string>();
+        for (const cb of createdBatches) {
+          createdIdByPair.set(batchPairKey(cb.medicineId, cb.batchNumber), cb.id);
+        }
 
-      if (existingBatch) {
-        if (line.existingBatchAction === 'SKIP') {
-          skippedCount += 1;
-          results.push({
+        const commercialRows: Prisma.CommercialDetailsCreateManyInput[] = [];
+        for (const { index, medicine, parsed } of linesToCreate) {
+          const { line, batchNumber } = parsed;
+          const batchId = createdIdByPair.get(batchPairKey(medicine.id, batchNumber))!;
+          const schemeJson = buildSchemeJson(line.scheme, line.quantity, line.freeQuantity);
+          const notes = buildInvoiceAuditNote({
+            fingerprint,
+            invoiceNumber: input.invoiceNumber,
+            invoiceDate: input.invoiceDate,
+            distributorName: resolvedDistributorName,
+            distributorGstin: resolvedDistributorGstin,
+            quantity: line.quantity,
+            freeQuantity: line.freeQuantity,
+            hsnCode: line.hsnCode,
+            netLineAmount: line.netLineAmount,
+            userNotes: line.privateNotes,
+          });
+
+          commercialRows.push({
+            batchId,
+            purchaseRate: line.purchaseRate,
+            mrp: line.mrp,
+            discountPercent: line.discountPercent,
+            gstPercent: line.gstPercent,
+            scheme: schemeJson,
+            privateNotes: notes,
+            updatedBy: userId,
+          });
+
+          createdCount += 1;
+          results[index] = {
             medicineId: medicine.id,
             medicineName: medicine.name,
-            batchId: existingBatch.id,
+            batchId,
             batchNumber,
-            action: 'SKIPPED',
-          });
-          continue;
+            action: 'CREATED',
+          };
         }
 
-        if (line.existingBatchAction !== 'UPDATE_EXISTING') {
-          throw new AppError(
-            409,
-            'DUPLICATE_BATCH_NUMBER',
-            `Batch "${batchNumber}" already exists for "${medicine.name}". Explicitly choose Update Existing Batch or Skip during review to avoid silent overwrites.`,
-          );
-        }
+        await tx.commercialDetails.createMany({
+          data: commercialRows,
+        });
+      }
+
+      // Apply updates for explicitly confirmed UPDATE_EXISTING lines
+      const commercialToCreateForExisting: Prisma.CommercialDetailsCreateManyInput[] = [];
+      for (const { index, medicine, existingBatch, parsed } of linesToUpdate) {
+        const { line, batchNumber, expiryDate, manufacturingDate } = parsed;
+        const schemeJson = buildSchemeJson(line.scheme, line.quantity, line.freeQuantity);
 
         await tx.batch.update({
           where: { id: existingBatch.id },
@@ -607,72 +773,211 @@ export async function confirmPurchaseInvoice(
             },
           });
         } else {
-          await tx.commercialDetails.create({
-            data: {
-              batchId: existingBatch.id,
-              purchaseRate: line.purchaseRate,
-              mrp: line.mrp,
-              discountPercent: line.discountPercent,
-              gstPercent: line.gstPercent,
-              scheme: schemeJson,
-              privateNotes: mergedNotes,
-              updatedBy: userId,
-            },
-          });
-        }
-
-        updatedCount += 1;
-        results.push({
-          medicineId: medicine.id,
-          medicineName: medicine.name,
-          batchId: existingBatch.id,
-          batchNumber,
-          action: 'UPDATED',
-        });
-      } else {
-        const createdBatch = await tx.batch.create({
-          data: {
-            medicineId: medicine.id,
-            batchNumber,
-            manufacturingDate,
-            expiryDate,
-          },
-        });
-
-        const notes = buildInvoiceAuditNote({
-          fingerprint,
-          invoiceNumber: input.invoiceNumber,
-          invoiceDate: input.invoiceDate,
-          distributorName: resolvedDistributorName,
-          distributorGstin: resolvedDistributorGstin,
-          quantity: line.quantity,
-          freeQuantity: line.freeQuantity,
-          hsnCode: line.hsnCode,
-          netLineAmount: line.netLineAmount,
-          userNotes: line.privateNotes,
-        });
-
-        await tx.commercialDetails.create({
-          data: {
-            batchId: createdBatch.id,
+          commercialToCreateForExisting.push({
+            batchId: existingBatch.id,
             purchaseRate: line.purchaseRate,
             mrp: line.mrp,
             discountPercent: line.discountPercent,
             gstPercent: line.gstPercent,
             scheme: schemeJson,
-            privateNotes: notes,
+            privateNotes: mergedNotes,
             updatedBy: userId,
-          },
-        });
+          });
+        }
 
-        createdCount += 1;
-        results.push({
+        updatedCount += 1;
+        results[index] = {
           medicineId: medicine.id,
           medicineName: medicine.name,
-          batchId: createdBatch.id,
+          batchId: existingBatch.id,
           batchNumber,
-          action: 'CREATED',
+          action: 'UPDATED',
+        };
+      }
+
+      if (commercialToCreateForExisting.length > 0) {
+        await tx.commercialDetails.createMany({
+          data: commercialToCreateForExisting,
         });
+      }
+    } else {
+      // Sequential path (for intra-invoice duplicate batch pairs or lightweight unit-test mocks)
+      for (let i = 0; i < parsedLines.length; i++) {
+        const { line, batchNumber, expiryDate, manufacturingDate } = parsedLines[i]!;
+        const medicine = canBulkRead
+          ? medicineMap.get(line.medicineId) ?? null
+          : await tx.medicine.findUnique({
+              where: { id: line.medicineId },
+              select: { id: true, name: true, active: true },
+            });
+        if (!medicine) {
+          throw new AppError(
+            404,
+            'MEDICINE_NOT_FOUND',
+            `Medicine ID "${line.medicineId}" was not found.`,
+          );
+        }
+        if (!medicine.active) {
+          throw new AppError(
+            409,
+            'INACTIVE_MEDICINE',
+            `Medicine "${medicine.name}" is inactive and cannot receive purchase batches.`,
+          );
+        }
+
+        const pairKey = batchPairKey(medicine.id, batchNumber);
+        const existingBatch = canBulkRead
+          ? existingBatchMap.get(pairKey) ?? null
+          : await tx.batch.findUnique({
+              where: {
+                medicineId_batchNumber: {
+                  medicineId: medicine.id,
+                  batchNumber,
+                },
+              },
+              include: { commercialDetails: true },
+            });
+
+        const schemeJson = buildSchemeJson(line.scheme, line.quantity, line.freeQuantity);
+
+        if (existingBatch) {
+          if (line.existingBatchAction === 'SKIP') {
+            skippedCount += 1;
+            results[i] = {
+              medicineId: medicine.id,
+              medicineName: medicine.name,
+              batchId: existingBatch.id,
+              batchNumber,
+              action: 'SKIPPED',
+            };
+            continue;
+          }
+
+          if (line.existingBatchAction !== 'UPDATE_EXISTING') {
+            throw new AppError(
+              409,
+              'DUPLICATE_BATCH_NUMBER',
+              `Batch "${batchNumber}" already exists for "${medicine.name}". Explicitly choose Update Existing Batch or Skip during review to avoid silent overwrites.`,
+            );
+          }
+
+          await tx.batch.update({
+            where: { id: existingBatch.id },
+            data: {
+              expiryDate,
+              ...(manufacturingDate !== null ? { manufacturingDate } : {}),
+            },
+          });
+
+          const mergedNotes = buildInvoiceAuditNote({
+            fingerprint,
+            invoiceNumber: input.invoiceNumber,
+            invoiceDate: input.invoiceDate,
+            distributorName: resolvedDistributorName,
+            distributorGstin: resolvedDistributorGstin,
+            quantity: line.quantity,
+            freeQuantity: line.freeQuantity,
+            hsnCode: line.hsnCode,
+            netLineAmount: line.netLineAmount,
+            userNotes: line.privateNotes,
+            existingNotes: existingBatch.commercialDetails?.privateNotes,
+          });
+
+          if (existingBatch.commercialDetails) {
+            await tx.commercialDetails.update({
+              where: { batchId: existingBatch.id },
+              data: {
+                purchaseRate: line.purchaseRate,
+                mrp: line.mrp,
+                discountPercent: line.discountPercent,
+                gstPercent: line.gstPercent,
+                scheme: schemeJson,
+                privateNotes: mergedNotes,
+                updatedBy: userId,
+              },
+            });
+          } else {
+            await tx.commercialDetails.create({
+              data: {
+                batchId: existingBatch.id,
+                purchaseRate: line.purchaseRate,
+                mrp: line.mrp,
+                discountPercent: line.discountPercent,
+                gstPercent: line.gstPercent,
+                scheme: schemeJson,
+                privateNotes: mergedNotes,
+                updatedBy: userId,
+              },
+            });
+          }
+
+          existingBatchMap.set(pairKey, {
+            id: existingBatch.id,
+            medicineId: medicine.id,
+            batchNumber,
+            commercialDetails: { privateNotes: mergedNotes },
+          });
+
+          updatedCount += 1;
+          results[i] = {
+            medicineId: medicine.id,
+            medicineName: medicine.name,
+            batchId: existingBatch.id,
+            batchNumber,
+            action: 'UPDATED',
+          };
+        } else {
+          const createdBatch = await tx.batch.create({
+            data: {
+              medicineId: medicine.id,
+              batchNumber,
+              manufacturingDate,
+              expiryDate,
+            },
+          });
+
+          const notes = buildInvoiceAuditNote({
+            fingerprint,
+            invoiceNumber: input.invoiceNumber,
+            invoiceDate: input.invoiceDate,
+            distributorName: resolvedDistributorName,
+            distributorGstin: resolvedDistributorGstin,
+            quantity: line.quantity,
+            freeQuantity: line.freeQuantity,
+            hsnCode: line.hsnCode,
+            netLineAmount: line.netLineAmount,
+            userNotes: line.privateNotes,
+          });
+
+          await tx.commercialDetails.create({
+            data: {
+              batchId: createdBatch.id,
+              purchaseRate: line.purchaseRate,
+              mrp: line.mrp,
+              discountPercent: line.discountPercent,
+              gstPercent: line.gstPercent,
+              scheme: schemeJson,
+              privateNotes: notes,
+              updatedBy: userId,
+            },
+          });
+
+          existingBatchMap.set(pairKey, {
+            id: createdBatch.id,
+            medicineId: medicine.id,
+            batchNumber,
+            commercialDetails: { privateNotes: notes },
+          });
+
+          createdCount += 1;
+          results[i] = {
+            medicineId: medicine.id,
+            medicineName: medicine.name,
+            batchId: createdBatch.id,
+            batchNumber,
+            action: 'CREATED',
+          };
+        }
       }
     }
 
@@ -690,7 +995,7 @@ export async function confirmPurchaseInvoice(
       },
       results,
     };
-  });
+  }, PURCHASE_INVOICE_CONFIRM_TX_OPTIONS);
 
   if (input.idempotencyKey) {
     recentConfirmations.set(input.idempotencyKey, {

@@ -165,16 +165,79 @@ export class NotificationService {
 
   /**
    * Create notifications for an explicit list of user IDs.
+   * Uses bulk createMany / createManyAndReturn to avoid N+1 per-user DB round-trips.
    */
   static async createForUsers(
     userIds: string[],
     data: Omit<CreateNotificationInput, 'userId'>,
     db: Prisma.TransactionClient | typeof prisma = prisma,
   ): Promise<PublicNotification[]> {
-    if (userIds.length === 0) return [];
+    const uniqueUserIds = Array.from(new Set(userIds));
+    if (uniqueUserIds.length === 0) return [];
 
+    const metadataValue =
+      data.metadata === undefined || data.metadata === null
+        ? Prisma.DbNull
+        : data.metadata;
+
+    const buildRow = (userId: string) => ({
+      userId,
+      type: data.type,
+      priority: data.priority,
+      title: data.title,
+      message: data.message,
+      entityType: data.entityType,
+      entityId: data.entityId ?? null,
+      dedupeKey: data.dedupeKey ?? null,
+      metadata: metadataValue,
+      isRead: false,
+      readAt: null,
+      isResolved: false,
+      resolvedAt: null,
+    });
+
+    const notifDelegate = db.notification as typeof db.notification & {
+      createManyAndReturn?: (args: {
+        data: ReturnType<typeof buildRow>[];
+        skipDuplicates?: boolean;
+      }) => Promise<Notification[]>;
+    };
+
+    if (typeof db.notification?.createMany === 'function') {
+      const CHUNK_SIZE = 500;
+      const rows = uniqueUserIds.map(buildRow);
+
+      if (data.dedupeKey) {
+        if (typeof db.notification.findMany === 'function') {
+          for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+            await db.notification.createMany({
+              data: rows.slice(i, i + CHUNK_SIZE),
+              skipDuplicates: true,
+            });
+          }
+          const resolved = await db.notification.findMany({
+            where: {
+              userId: { in: uniqueUserIds },
+              dedupeKey: data.dedupeKey,
+            },
+          });
+          return resolved.map(toPublicNotification);
+        }
+      } else if (typeof notifDelegate.createManyAndReturn === 'function') {
+        const createdAll: Notification[] = [];
+        for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
+          const chunkCreated = await notifDelegate.createManyAndReturn({
+            data: rows.slice(i, i + CHUNK_SIZE),
+          });
+          createdAll.push(...chunkCreated);
+        }
+        return createdAll.map(toPublicNotification);
+      }
+    }
+
+    // Fallback for lightweight unit-test mocks without bulk notification methods
     const results: PublicNotification[] = [];
-    for (const userId of userIds) {
+    for (const userId of uniqueUserIds) {
       const created = await this.createNotification({ ...data, userId }, db);
       if (created) {
         results.push(created);
@@ -360,7 +423,7 @@ export class NotificationService {
   }
 
   /**
-   * Resolve / supersede prior notifications for an entity.
+   * Resolve / supersede prior notifications for a single entity.
    */
   static async resolveOrSupersede(
     entityType: string,
@@ -368,10 +431,26 @@ export class NotificationService {
     types?: NotificationType[],
     db: Prisma.TransactionClient | typeof prisma = prisma,
   ): Promise<number> {
+    return this.resolveOrSupersedeMany(entityType, [entityId], types, db);
+  }
+
+  /**
+   * Bulk-resolve / supersede prior notifications for multiple entity IDs in a single pair
+   * of updateMany queries (preserves original readAt on already-read notifications).
+   */
+  static async resolveOrSupersedeMany(
+    entityType: string,
+    entityIds: readonly string[],
+    types?: NotificationType[],
+    db: Prisma.TransactionClient | typeof prisma = prisma,
+  ): Promise<number> {
+    const uniqueIds = Array.from(new Set(entityIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return 0;
+
     const now = new Date();
     const baseWhere: Prisma.NotificationWhereInput = {
       entityType,
-      entityId,
+      entityId: uniqueIds.length === 1 ? uniqueIds[0]! : { in: uniqueIds },
       ...(types && types.length > 0 ? { type: { in: types } } : {}),
       isResolved: false,
     };

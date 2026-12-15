@@ -660,11 +660,21 @@ export async function matchInvoiceAgainstCatalogue(
       }),
       db.medicine.findMany({
         where: { active: true },
-        include: {
+        select: {
+          id: true,
+          name: true,
+          form: true,
+          packQuantity: true,
+          packUnit: true,
+          active: true,
           manufacturer: { select: { id: true, name: true } },
           composition: { select: { id: true, displayText: true } },
           batches: {
-            include: {
+            select: {
+              id: true,
+              batchNumber: true,
+              manufacturingDate: true,
+              expiryDate: true,
               commercialDetails: {
                 select: {
                   purchaseRate: true,

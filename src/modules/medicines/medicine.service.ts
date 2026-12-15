@@ -1,4 +1,4 @@
-import { Prisma, type Batch, type CommercialDetails, type Composition, type CompositionSalt, type Manufacturer, type Medicine, type MR, type User } from '@prisma/client/index';
+import { Prisma, type Batch, type CommercialDetails, type Composition, type Manufacturer, type Medicine, type MR, type User } from '@prisma/client/index';
 import { calculateCommercialMetrics } from '../../common/commercial.utils.js';
 import { AppError } from '../../common/errors/app-error.js';
 import { logger } from '../../lib/logger.js';
@@ -9,11 +9,7 @@ import {
   getLatestBatchForMedicine,
   getLatestBatchWithCommercialDetailsForMedicine,
 } from '../batches/batch.service.js';
-import { formatCompositionDisplayText } from '../compositions/composition.utils.js';
-import {
-  canonicalizeVerifiedSpelling,
-  normalizeSaltNameForResolution,
-} from '../ocr/ocr-composition-resolver.service.js';
+import { resolveOrCreateCompositionFromSaltsBulk } from '../compositions/composition-resolution.service.js';
 import type {
   CreateMedicineInput,
   ListMedicinesInput,
@@ -22,17 +18,26 @@ import type {
   UpdateMedicineInput,
 } from './medicine.schemas.js';
 
+const MEDICINE_TX_OPTIONS = {
+  maxWait: 5_000,
+  timeout: 10_000,
+} as const;
+
 type CompositionReference = Pick<Composition, 'id' | 'displayText'>;
 type ManufacturerReference = Pick<Manufacturer, 'id' | 'name'>;
 type MrReference = Pick<MR, 'id' | 'name' | 'company' | 'phone'>;
 type UserReference = Pick<User, 'id' | 'name'>;
 
-type CommercialDetailsRecord = CommercialDetails & {
-  updatedByUser: UserReference;
+type CommercialDetailsSummary = Pick<
+  CommercialDetails,
+  'id' | 'batchId' | 'purchaseRate' | 'mrp' | 'discountPercent' | 'gstPercent' | 'scheme' | 'updatedAt'
+> & {
+  updatedByUser?: UserReference;
+  privateNotes?: string | null;
 };
 
 type BatchWithCommercial = Batch & {
-  commercialDetails: CommercialDetailsRecord | null;
+  commercialDetails: CommercialDetailsSummary | null;
 };
 
 type MedicineRecord = Medicine & {
@@ -75,8 +80,15 @@ const medicineInclude = {
     take: 20,
     include: {
       commercialDetails: {
-        include: {
-          updatedByUser: { select: { id: true, name: true } },
+        select: {
+          id: true,
+          batchId: true,
+          purchaseRate: true,
+          mrp: true,
+          discountPercent: true,
+          gstPercent: true,
+          scheme: true,
+          updatedAt: true,
         },
       },
     },
@@ -131,6 +143,7 @@ export interface MedicineStore extends ReferenceStore {
         | { createdAt?: 'asc' | 'desc' }
         | { updatedAt?: 'asc' | 'desc' }
         | Record<string, unknown>;
+      take?: number;
     }): PromiseLike<MedicineRecord[]>;
     findUnique(args: {
       where: { id: string };
@@ -292,6 +305,13 @@ export const listMedicines = async (
   const sortBy = input.sortBy ?? 'name';
   const sortOrder = input.sortOrder ?? 'asc';
 
+  const canApplyDbTake =
+    input.limit !== undefined &&
+    minPrice === undefined &&
+    maxPrice === undefined &&
+    sortBy !== 'mrp' &&
+    sortBy !== 'margin';
+
   const medicines = await db.medicine.findMany({
     where: {
       ...(input.includeInactive ? {} : { active: true }),
@@ -310,6 +330,7 @@ export const listMedicines = async (
     },
     include: medicineInclude,
     orderBy: getOrderBy(sortBy, sortOrder),
+    ...(canApplyDbTake ? { take: input.limit } : {}),
   });
 
   let entries = medicines.map((medicine) => ({
@@ -351,7 +372,8 @@ export const listMedicines = async (
     });
   }
 
-  return entries.map(({ medicine }) => medicine);
+  const sliced = input.limit !== undefined && !canApplyDbTake ? entries.slice(0, input.limit) : entries;
+  return sliced.map(({ medicine }) => medicine);
 };
 
 export const getMedicine = async (
@@ -367,7 +389,7 @@ export const getMedicine = async (
 const resolveManufacturer = async (
   tx: Prisma.TransactionClient,
   input: { manufacturerId?: string; manufacturerName?: string },
-): Promise<string> => {
+): Promise<ManufacturerReference> => {
   const rawName = input.manufacturerName?.trim();
 
   if (input.manufacturerId) {
@@ -378,7 +400,7 @@ const resolveManufacturer = async (
     if (manufacturer) {
       if (!manufacturer.active) throw inactiveReference('manufacturer');
       if (!rawName || manufacturer.name.toLowerCase() === rawName.toLowerCase()) {
-        return manufacturer.id;
+        return { id: manufacturer.id, name: manufacturer.name };
       }
     } else if (!rawName) {
       throw referenceNotFound('manufacturer');
@@ -395,15 +417,34 @@ const resolveManufacturer = async (
       if (!existing.active) {
         throw inactiveReference('manufacturer');
       }
-      return existing.id;
+      return { id: existing.id, name: existing.name };
     }
 
-    // Use ON CONFLICT DO NOTHING (createMany skipDuplicates) to avoid aborting the PostgreSQL
-    // transaction (SQLSTATE 25P02) on concurrent inserts of the same manufacturer name.
-    await tx.manufacturer.createMany({
-      data: [{ name: rawName, active: true }],
-      skipDuplicates: true,
-    });
+    // Use ON CONFLICT DO NOTHING (createManyAndReturn / createMany skipDuplicates) to avoid
+    // aborting the PostgreSQL transaction (SQLSTATE 25P02) on concurrent inserts of the same name.
+    const mfgDelegate = tx.manufacturer as typeof tx.manufacturer & {
+      createManyAndReturn?: (args: {
+        data: Array<{ name: string; active: true }>;
+        skipDuplicates: true;
+        select: { id: true; name: true; active: true };
+      }) => Promise<Array<{ id: string; name: string; active: boolean }>>;
+    };
+
+    if (typeof mfgDelegate.createManyAndReturn === 'function') {
+      const inserted = await mfgDelegate.createManyAndReturn({
+        data: [{ name: rawName, active: true }],
+        skipDuplicates: true,
+        select: { id: true, name: true, active: true },
+      });
+      if (inserted[0]) {
+        return { id: inserted[0].id, name: inserted[0].name };
+      }
+    } else {
+      await tx.manufacturer.createMany({
+        data: [{ name: rawName, active: true }],
+        skipDuplicates: true,
+      });
+    }
 
     const resolved = await tx.manufacturer.findFirst({
       where: { name: { equals: rawName, mode: 'insensitive' } },
@@ -411,181 +452,125 @@ const resolveManufacturer = async (
     });
     if (resolved) {
       if (!resolved.active) throw inactiveReference('manufacturer');
-      return resolved.id;
+      return { id: resolved.id, name: resolved.name };
     }
   }
 
   throw referenceNotFound('manufacturer');
 };
 
-type SaltInputItem = {
-  saltId?: string;
-  name?: string;
-  saltName?: string;
-  amount: number;
-  unit: CompositionSalt['unit'];
+type InitialBatchPayload = {
+  batchNumber: string;
+  manufacturingDate: Date | null;
+  expiryDate: Date;
+  commData?: {
+    purchaseRate: number;
+    mrp: number;
+    discountPercent: number;
+    gstPercent: number;
+    scheme?: Prisma.InputJsonValue | null;
+    privateNotes?: string | null;
+  };
 };
 
-const resolveCompositionFromSalts = async (
-  tx: Prisma.TransactionClient,
-  saltInputs: SaltInputItem[],
-): Promise<string> => {
-  const resolvedSalts: Array<{ id: string; name: string; amount: number; unit: CompositionSalt['unit'] }> = [];
+const extractInitialBatchPayload = (input: CreateMedicineInput): InitialBatchPayload | null => {
+  let batchNumber: string | undefined;
+  let manufacturingDate: Date | null = null;
+  let expiryDate: Date | undefined;
+  let commData: InitialBatchPayload['commData'];
 
-  for (const item of saltInputs) {
-    const rawName = (item.name || item.saltName)?.trim().replace(/\s+/g, ' ');
-    let saltRecord: { id: string; name: string; active: boolean } | null = null;
-
-    if (item.saltId) {
-      saltRecord = await tx.salt.findUnique({
-        where: { id: item.saltId },
-        select: { id: true, name: true, active: true },
-      });
-      if (saltRecord && rawName && saltRecord.name.toLowerCase() !== rawName.toLowerCase()) {
-        saltRecord = null;
-      }
+  if (input.firstBatch) {
+    batchNumber = input.firstBatch.batchNumber;
+    manufacturingDate = input.firstBatch.manufacturingDate ?? null;
+    expiryDate = input.firstBatch.expiryDate;
+    const fbComm = input.firstBatch.commercialDetails;
+    if (fbComm) {
+      commData = {
+        purchaseRate: fbComm.purchaseRate ?? 0,
+        mrp: fbComm.mrp,
+        discountPercent: fbComm.discountPercent ?? 0,
+        gstPercent: fbComm.gstPercent ?? 0,
+        scheme: fbComm.scheme as Prisma.InputJsonValue,
+        privateNotes: fbComm.privateNotes,
+      };
+    } else if (input.firstBatch.mrp !== undefined) {
+      commData = {
+        purchaseRate: input.firstBatch.purchaseRate ?? 0,
+        mrp: input.firstBatch.mrp,
+        discountPercent: input.firstBatch.discountPercent ?? 0,
+        gstPercent: input.firstBatch.gstPercent ?? 0,
+        scheme: input.firstBatch.scheme as Prisma.InputJsonValue,
+        privateNotes: input.firstBatch.privateNotes,
+      };
     }
-
-    if (!saltRecord && rawName) {
-      saltRecord = await tx.salt.findFirst({
-        where: { name: { equals: rawName, mode: 'insensitive' } },
-        select: { id: true, name: true, active: true },
-      });
-
-      if (!saltRecord) {
-        // Check verified pharmacopoeial pure-spelling equivalents (e.g. Amoxycillin <-> Amoxicillin)
-        // to avoid creating duplicate Salt rows due to spelling variations.
-        const targetCanonical = canonicalizeVerifiedSpelling(
-          normalizeSaltNameForResolution(rawName),
-        );
-        if (targetCanonical && typeof tx.salt.findMany === 'function') {
-          const allActiveSalts = await tx.salt.findMany({
-            where: { active: true },
-            select: { id: true, name: true, active: true },
-          });
-          const spellingMatches = allActiveSalts.filter(
-            (s) =>
-              canonicalizeVerifiedSpelling(normalizeSaltNameForResolution(s.name)) ===
-              targetCanonical,
-          );
-          if (spellingMatches.length === 1) {
-            saltRecord = spellingMatches[0]!;
-          }
-        }
-      }
-
-      if (!saltRecord) {
-        // Use ON CONFLICT DO NOTHING (createMany skipDuplicates) to avoid aborting the PostgreSQL
-        // transaction (SQLSTATE 25P02) on concurrent inserts of the same salt name.
-        await tx.salt.createMany({
-          data: [{ name: rawName, description: null, active: true }],
-          skipDuplicates: true,
-        });
-        saltRecord = await tx.salt.findFirst({
-          where: { name: { equals: rawName, mode: 'insensitive' } },
-          select: { id: true, name: true, active: true },
-        });
-      }
+  } else if (input.batchNumber && input.expiryDate) {
+    batchNumber = input.batchNumber;
+    manufacturingDate = input.manufacturingDate ?? null;
+    expiryDate = input.expiryDate;
+    if (input.commercialDetails) {
+      commData = {
+        purchaseRate: input.commercialDetails.purchaseRate ?? 0,
+        mrp: input.commercialDetails.mrp,
+        discountPercent: input.commercialDetails.discountPercent ?? 0,
+        gstPercent: input.commercialDetails.gstPercent ?? 0,
+        scheme: input.commercialDetails.scheme as Prisma.InputJsonValue,
+        privateNotes: input.commercialDetails.privateNotes,
+      };
+    } else if (input.mrp !== undefined) {
+      commData = {
+        purchaseRate: input.purchaseRate ?? 0,
+        mrp: input.mrp,
+        discountPercent: input.discountPercent ?? 0,
+        gstPercent: input.gstPercent ?? 0,
+        scheme: input.scheme as Prisma.InputJsonValue,
+        privateNotes: input.privateNotes,
+      };
     }
-
-    if (!saltRecord) {
-      throw referenceNotFound('salt');
+  } else if (input.commercialDetails || input.mrp !== undefined) {
+    batchNumber = 'BATCH-001';
+    manufacturingDate = input.manufacturingDate ?? null;
+    expiryDate = input.expiryDate ?? new Date(Date.now() + 2 * 365 * 24 * 60 * 60 * 1000);
+    if (input.commercialDetails) {
+      commData = {
+        purchaseRate: input.commercialDetails.purchaseRate ?? 0,
+        mrp: input.commercialDetails.mrp,
+        discountPercent: input.commercialDetails.discountPercent ?? 0,
+        gstPercent: input.commercialDetails.gstPercent ?? 0,
+        scheme: input.commercialDetails.scheme as Prisma.InputJsonValue,
+        privateNotes: input.commercialDetails.privateNotes,
+      };
+    } else {
+      commData = {
+        purchaseRate: input.purchaseRate ?? 0,
+        mrp: input.mrp!,
+        discountPercent: input.discountPercent ?? 0,
+        gstPercent: input.gstPercent ?? 0,
+        scheme: input.scheme as Prisma.InputJsonValue,
+        privateNotes: input.privateNotes,
+      };
     }
-
-    if (!saltRecord.active) {
-      throw inactiveReference('salt');
-    }
-
-    resolvedSalts.push({
-      id: saltRecord.id,
-      name: saltRecord.name,
-      amount: item.amount,
-      unit: item.unit,
-    });
   }
 
-  const seenSaltIds = new Set<string>();
-  for (const salt of resolvedSalts) {
-    if (seenSaltIds.has(salt.id)) {
-      throw new AppError(
-        400,
-        'DUPLICATE_SALT_IN_COMPOSITION',
-        `Duplicate salt '${salt.name}' provided in composition. Each salt in a composition must be unique`,
-      );
-    }
-    seenSaltIds.add(salt.id);
+  if (!batchNumber || !expiryDate) {
+    return null;
   }
 
-  const compositionSaltIds: string[] = [];
-  for (const item of resolvedSalts) {
-    let compSalt = await tx.compositionSalt.findFirst({
-      where: {
-        saltId: item.id,
-        amount: item.amount,
-        unit: item.unit,
-      },
-      select: { id: true },
-    });
-    if (!compSalt) {
-      compSalt = await tx.compositionSalt.create({
-        data: {
-          saltId: item.id,
-          amount: item.amount,
-          unit: item.unit,
-        },
-        select: { id: true },
-      });
-    }
-    compositionSaltIds.push(compSalt.id);
+  if (manufacturingDate && expiryDate <= manufacturingDate) {
+    throw new AppError(400, 'INVALID_DATES', 'Expiry date must be after manufacturing date');
   }
 
-  const candidateCompositions = await tx.composition.findMany({
-    where: {
-      compositionSaltLinks: {
-        some: {
-          compositionSaltId: { in: compositionSaltIds },
-        },
-      },
-    },
-    include: {
-      compositionSaltLinks: { select: { compositionSaltId: true } },
-    },
-  });
+  return { batchNumber, manufacturingDate, expiryDate, commData };
+};
 
-  const matchingComp = candidateCompositions.find((comp: { id: string; active: boolean; compositionSaltLinks: Array<{ compositionSaltId: string }> }) => {
-    if (comp.compositionSaltLinks.length !== compositionSaltIds.length) return false;
-    const linkedIds = new Set(comp.compositionSaltLinks.map((l) => l.compositionSaltId));
-    return compositionSaltIds.every((id) => linkedIds.has(id));
-  });
-
-  if (matchingComp) {
-    if (matchingComp.active === false) {
-      await tx.composition.update({
-        where: { id: matchingComp.id },
-        data: { active: true },
-      });
-    }
-    return matchingComp.id;
-  }
-
-  const displayText = formatCompositionDisplayText(resolvedSalts);
-
-  const newComp = await tx.composition.create({
-    data: {
-      displayText,
-      description: null,
-      active: true,
-    },
-  });
-
-  await tx.compositionCompositionSalt.createMany({
-    data: compositionSaltIds.map((compositionSaltId) => ({
-      compositionId: newComp.id,
-      compositionSaltId,
-    })),
-  });
-
-  return newComp.id;
+const supportsNotificationDb = (db: unknown): boolean => {
+  const candidate = db as {
+    user?: { findMany?: unknown };
+    notification?: { createMany?: unknown };
+  } | null;
+  return (
+    typeof candidate?.user?.findMany === 'function' &&
+    typeof candidate?.notification?.createMany === 'function'
+  );
 };
 
 export const createMedicine = async (
@@ -594,13 +579,16 @@ export const createMedicine = async (
   db = prisma,
 ): Promise<PublicMedicine> => {
   const saltInputs = input.salts ?? input.compositionSalts;
+  // Validate initial batch dates and assemble payload before opening a DB transaction
+  const initialBatch = extractInitialBatchPayload(input);
 
   const created = await (db as unknown as typeof prisma).$transaction(async (tx) => {
-    const resolvedManufacturerId = await resolveManufacturer(tx, {
+    const resolvedManufacturer = await resolveManufacturer(tx, {
       manufacturerId: input.manufacturerId,
       manufacturerName: input.manufacturerName,
     });
 
+    let resolvedMr: MrReference | null = null;
     if (input.mrId) {
       const mr = await tx.mR.findUnique({
         where: { id: input.mrId },
@@ -608,29 +596,30 @@ export const createMedicine = async (
       });
       if (!mr) throw referenceNotFound('mr');
       if (!mr.active) throw inactiveReference('mr');
+      resolvedMr = { id: mr.id, name: mr.name, company: mr.company, phone: mr.phone };
     }
 
-    let resolvedCompositionId = input.compositionId;
-
+    let resolvedComposition: CompositionReference;
     if (saltInputs && saltInputs.length > 0) {
-      resolvedCompositionId = await resolveCompositionFromSalts(tx, saltInputs);
-    } else if (resolvedCompositionId) {
+      resolvedComposition = await resolveOrCreateCompositionFromSaltsBulk(tx, saltInputs);
+    } else if (input.compositionId) {
       const composition = await tx.composition.findUnique({
-        where: { id: resolvedCompositionId },
+        where: { id: input.compositionId },
         select: { id: true, displayText: true, active: true },
       });
       if (!composition) throw referenceNotFound('composition');
       if (!composition.active) throw inactiveReference('composition');
+      resolvedComposition = { id: composition.id, displayText: composition.displayText };
     } else {
       throw referenceNotFound('composition');
     }
 
-    let createdMedicine: MedicineRecord;
+    let createdMedicine: Medicine;
     try {
-      createdMedicine = (await tx.medicine.create({
+      createdMedicine = await tx.medicine.create({
         data: {
           name: input.name,
-          compositionId: resolvedCompositionId,
+          compositionId: resolvedComposition.id,
           form: input.form,
           packQuantity: input.packQuantity,
           packUnit: input.packUnit,
@@ -643,12 +632,11 @@ export const createMedicine = async (
           storageInstructions: input.storageInstructions ?? null,
           barcode: input.barcode ? (input.barcode.trim() || null) : null,
           prescriptionRequired: input.prescriptionRequired,
-          manufacturerId: resolvedManufacturerId,
+          manufacturerId: resolvedManufacturer.id,
           mrId: input.mrId ?? null,
           active: true,
         },
-        include: medicineInclude,
-      })) as MedicineRecord;
+      });
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new AppError(409, 'DUPLICATE_BARCODE', 'A medicine with this barcode already exists');
@@ -656,134 +644,60 @@ export const createMedicine = async (
       throw error;
     }
 
-    // Determine First Batch Information
-    let batchNumber: string | undefined;
-    let manufacturingDate: Date | null = null;
-    let expiryDate: Date | undefined;
-    let commData: {
-      purchaseRate: number;
-      mrp: number;
-      discountPercent: number;
-      gstPercent: number;
-      scheme?: Prisma.InputJsonValue | null;
-      privateNotes?: string | null;
-    } | undefined;
-
-    if (input.firstBatch) {
-      batchNumber = input.firstBatch.batchNumber;
-      manufacturingDate = input.firstBatch.manufacturingDate ?? null;
-      expiryDate = input.firstBatch.expiryDate;
-      const fbComm = input.firstBatch.commercialDetails;
-      if (fbComm) {
-        commData = {
-          purchaseRate: fbComm.purchaseRate ?? 0,
-          mrp: fbComm.mrp,
-          discountPercent: fbComm.discountPercent ?? 0,
-          gstPercent: fbComm.gstPercent ?? 0,
-          scheme: fbComm.scheme as Prisma.InputJsonValue,
-          privateNotes: fbComm.privateNotes,
-        };
-      } else if (input.firstBatch.mrp !== undefined) {
-        commData = {
-          purchaseRate: input.firstBatch.purchaseRate ?? 0,
-          mrp: input.firstBatch.mrp,
-          discountPercent: input.firstBatch.discountPercent ?? 0,
-          gstPercent: input.firstBatch.gstPercent ?? 0,
-          scheme: input.firstBatch.scheme as Prisma.InputJsonValue,
-          privateNotes: input.firstBatch.privateNotes,
-        };
-      }
-    } else if (input.batchNumber && input.expiryDate) {
-      batchNumber = input.batchNumber;
-      manufacturingDate = input.manufacturingDate ?? null;
-      expiryDate = input.expiryDate;
-      if (input.commercialDetails) {
-        commData = {
-          purchaseRate: input.commercialDetails.purchaseRate ?? 0,
-          mrp: input.commercialDetails.mrp,
-          discountPercent: input.commercialDetails.discountPercent ?? 0,
-          gstPercent: input.commercialDetails.gstPercent ?? 0,
-          scheme: input.commercialDetails.scheme as Prisma.InputJsonValue,
-          privateNotes: input.commercialDetails.privateNotes,
-        };
-      } else if (input.mrp !== undefined) {
-        commData = {
-          purchaseRate: input.purchaseRate ?? 0,
-          mrp: input.mrp,
-          discountPercent: input.discountPercent ?? 0,
-          gstPercent: input.gstPercent ?? 0,
-          scheme: input.scheme as Prisma.InputJsonValue,
-          privateNotes: input.privateNotes,
-        };
-      }
-    } else if (input.commercialDetails || input.mrp !== undefined) {
-      batchNumber = 'BATCH-001';
-      manufacturingDate = input.manufacturingDate ?? null;
-      expiryDate = input.expiryDate ?? new Date(Date.now() + 2 * 365 * 24 * 60 * 60 * 1000);
-      if (input.commercialDetails) {
-        commData = {
-          purchaseRate: input.commercialDetails.purchaseRate ?? 0,
-          mrp: input.commercialDetails.mrp,
-          discountPercent: input.commercialDetails.discountPercent ?? 0,
-          gstPercent: input.commercialDetails.gstPercent ?? 0,
-          scheme: input.commercialDetails.scheme as Prisma.InputJsonValue,
-          privateNotes: input.commercialDetails.privateNotes,
-        };
-      } else {
-        commData = {
-          purchaseRate: input.purchaseRate ?? 0,
-          mrp: input.mrp!,
-          discountPercent: input.discountPercent ?? 0,
-          gstPercent: input.gstPercent ?? 0,
-          scheme: input.scheme as Prisma.InputJsonValue,
-          privateNotes: input.privateNotes,
-        };
-      }
-    }
-
-    if (batchNumber && expiryDate) {
-      if (manufacturingDate && expiryDate <= manufacturingDate) {
-        throw new AppError(400, 'INVALID_DATES', 'Expiry date must be after manufacturing date');
-      }
-
-      const createdBatch = await tx.batch.create({
+    if (initialBatch) {
+      const { batchNumber, manufacturingDate, expiryDate, commData } = initialBatch;
+      await tx.batch.create({
         data: {
           medicineId: createdMedicine.id,
           batchNumber,
           manufacturingDate,
           expiryDate,
+          ...(commData && userId
+            ? {
+                commercialDetails: {
+                  create: {
+                    purchaseRate: commData.purchaseRate ?? 0,
+                    mrp: commData.mrp,
+                    discountPercent: commData.discountPercent ?? 0,
+                    gstPercent: commData.gstPercent ?? 0,
+                    scheme:
+                      commData.scheme === undefined || commData.scheme === null
+                        ? Prisma.DbNull
+                        : (commData.scheme as Prisma.InputJsonValue),
+                    privateNotes: commData.privateNotes ?? null,
+                    updatedBy: userId,
+                  },
+                },
+              }
+            : {}),
         },
       });
-
-      if (commData && userId) {
-        await tx.commercialDetails.create({
-          data: {
-            batchId: createdBatch.id,
-            purchaseRate: commData.purchaseRate ?? 0,
-            mrp: commData.mrp,
-            discountPercent: commData.discountPercent ?? 0,
-            gstPercent: commData.gstPercent ?? 0,
-            scheme:
-              commData.scheme === undefined || commData.scheme === null
-                ? Prisma.DbNull
-                : (commData.scheme as Prisma.InputJsonValue),
-            privateNotes: commData.privateNotes ?? null,
-            updatedBy: userId,
-          },
-        });
-      }
-
-      const refreshed = await tx.medicine.findUnique({
-        where: { id: createdMedicine.id },
-        include: medicineInclude,
-      });
-      if (refreshed) {
-        createdMedicine = refreshed as MedicineRecord;
-      }
     }
 
-    return toPublicMedicine(createdMedicine);
-  });
+    return {
+      id: createdMedicine.id,
+      name: createdMedicine.name,
+      composition: resolvedComposition,
+      form: createdMedicine.form,
+      packQuantity: Number(createdMedicine.packQuantity),
+      packUnit: createdMedicine.packUnit,
+      shortDescription: createdMedicine.shortDescription,
+      imageUrl: createdMedicine.imageUrl,
+      uses: createdMedicine.uses,
+      recommendedAgeGroup: createdMedicine.recommendedAgeGroup,
+      directions: createdMedicine.directions,
+      warnings: createdMedicine.warnings,
+      storageInstructions: createdMedicine.storageInstructions,
+      barcode: createdMedicine.barcode,
+      prescriptionRequired: createdMedicine.prescriptionRequired,
+      manufacturer: resolvedManufacturer,
+      mr: resolvedMr,
+      active: createdMedicine.active,
+      mrp: initialBatch?.commData && userId ? Number(initialBatch.commData.mrp) : null,
+      createdAt: createdMedicine.createdAt,
+      updatedAt: createdMedicine.updatedAt,
+    };
+  }, MEDICINE_TX_OPTIONS);
 
   try {
     await NotificationService.createForRole(
@@ -798,9 +712,10 @@ export const createMedicine = async (
         dedupeKey: `MEDICINE_CREATED:${created.id}`,
         metadata: { medicineId: created.id, medicineName: created.name },
       },
+      supportsNotificationDb(db) ? { db: db as typeof prisma } : undefined,
     );
-  } catch {
-    // Non-blocking notification
+  } catch (notifErr) {
+    logger.warn({ err: notifErr, medicineId: created.id }, 'Failed to emit MEDICINE_CREATED notification');
   }
 
   return created;
@@ -815,7 +730,10 @@ export const updateMedicine = async (
   let oldImageUrlToDelete: string | null = null;
 
   const runUpdate = async (tx: Prisma.TransactionClient): Promise<PublicMedicine> => {
-    const existing = await tx.medicine.findUnique({ where: { id }, include: medicineInclude });
+    const existing = await tx.medicine.findUnique({
+      where: { id },
+      select: { id: true, imageUrl: true },
+    });
     if (!existing) throw medicineNotFound();
 
     if (
@@ -828,10 +746,11 @@ export const updateMedicine = async (
 
     let resolvedManufacturerId: string | undefined;
     if (input.manufacturerId !== undefined || input.manufacturerName !== undefined) {
-      resolvedManufacturerId = await resolveManufacturer(tx, {
+      const resolvedMfg = await resolveManufacturer(tx, {
         manufacturerId: input.manufacturerId,
         manufacturerName: input.manufacturerName,
       });
+      resolvedManufacturerId = resolvedMfg.id;
     }
 
     if (input.mrId !== undefined && input.mrId !== null) {
@@ -847,7 +766,8 @@ export const updateMedicine = async (
     const saltInputs = input.salts ?? input.compositionSalts;
 
     if (saltInputs && saltInputs.length > 0) {
-      resolvedCompositionId = await resolveCompositionFromSalts(tx, saltInputs);
+      const resolvedComp = await resolveOrCreateCompositionFromSaltsBulk(tx, saltInputs);
+      resolvedCompositionId = resolvedComp.id;
     } else if (input.compositionId !== undefined) {
       const composition = await tx.composition.findUnique({
         where: { id: input.compositionId },
@@ -974,7 +894,10 @@ export const updateMedicine = async (
         });
       }
 
+      let updatedMrp: number | null;
       if (latestBatch.commercialDetails) {
+        const nextMrp =
+          commData.mrp !== undefined ? commData.mrp : Number(latestBatch.commercialDetails.mrp);
         await tx.commercialDetails.update({
           where: { batchId: latestBatch.id },
           data: {
@@ -1003,6 +926,7 @@ export const updateMedicine = async (
             updatedBy: userId,
           },
         });
+        updatedMrp = nextMrp;
       } else if (commData.mrp !== undefined) {
         await tx.commercialDetails.create({
           data: {
@@ -1019,6 +943,7 @@ export const updateMedicine = async (
             updatedBy: userId,
           },
         });
+        updatedMrp = Number(commData.mrp);
       } else {
         throw new AppError(
           400,
@@ -1027,19 +952,16 @@ export const updateMedicine = async (
         );
       }
 
-      const refreshed = await tx.medicine.findUnique({
-        where: { id },
-        include: medicineInclude,
-      });
-      if (refreshed) {
-        updatedMedicine = refreshed as MedicineRecord;
-      }
+      return {
+        ...toPublicMedicine(updatedMedicine),
+        mrp: updatedMrp,
+      };
     }
 
     return toPublicMedicine(updatedMedicine);
   };
 
-  const result = await (db as unknown as typeof prisma).$transaction(runUpdate);
+  const result = await (db as unknown as typeof prisma).$transaction(runUpdate, MEDICINE_TX_OPTIONS);
 
   if (oldImageUrlToDelete) {
     try {
@@ -1065,9 +987,10 @@ export const updateMedicine = async (
         dedupeKey: `MEDICINE_UPDATED:${result.id}:${new Date(result.updatedAt).getTime()}`,
         metadata: { medicineId: result.id, medicineName: result.name },
       },
+      supportsNotificationDb(db) ? { db: db as unknown as typeof prisma } : undefined,
     );
-  } catch {
-    // Non-blocking notification
+  } catch (notifErr) {
+    logger.warn({ err: notifErr, medicineId: result.id }, 'Failed to emit MEDICINE_UPDATED notification');
   }
 
   return result;
@@ -1098,21 +1021,34 @@ export const deactivateMedicine = async (
     }
   }
 
-  // Resolve any active expiry notifications for batches belonging to this deactivated medicine (AUD-042)
+  // Bulk-resolve any active expiry notifications for batches belonging to this deactivated medicine (AUD-042)
   if (existing.batches && existing.batches.length > 0) {
-    for (const batch of existing.batches) {
-      try {
-        await NotificationService.resolveOrSupersede(
-          'MEDICINE_BATCH',
-          batch.id,
-          ['MEDICINE_EXPIRED', 'MEDICINE_EXPIRING_SOON'],
-        );
-      } catch (notifErr) {
-        logger.warn(
-          { err: notifErr, medicineId: result.id, batchId: batch.id },
-          'Failed to resolve batch expiry notifications on medicine deactivation',
-        );
-      }
+    try {
+      const batchIds = existing.batches.map((b) => b.id);
+      const resolveFn =
+        typeof NotificationService.resolveOrSupersedeMany === 'function'
+          ? () =>
+              NotificationService.resolveOrSupersedeMany(
+                'MEDICINE_BATCH',
+                batchIds,
+                ['MEDICINE_EXPIRED', 'MEDICINE_EXPIRING_SOON'],
+                supportsNotificationDb(db) ? (db as unknown as typeof prisma) : undefined,
+              )
+          : async () => {
+              for (const batchId of batchIds) {
+                await NotificationService.resolveOrSupersede(
+                  'MEDICINE_BATCH',
+                  batchId,
+                  ['MEDICINE_EXPIRED', 'MEDICINE_EXPIRING_SOON'],
+                );
+              }
+            };
+      await resolveFn();
+    } catch (notifErr) {
+      logger.warn(
+        { err: notifErr, medicineId: result.id },
+        'Failed to resolve batch expiry notifications on medicine deactivation',
+      );
     }
   }
 
@@ -1129,9 +1065,10 @@ export const deactivateMedicine = async (
         dedupeKey: `MEDICINE_DELETED:${result.id}:${Date.now()}`,
         metadata: { medicineId: result.id, medicineName: result.name },
       },
+      supportsNotificationDb(db) ? { db: db as unknown as typeof prisma } : undefined,
     );
-  } catch {
-    // Non-blocking notification
+  } catch (notifErr) {
+    logger.warn({ err: notifErr, medicineId: result.id }, 'Failed to emit MEDICINE_DELETED notification');
   }
 
   return result;

@@ -216,6 +216,7 @@ export async function buildCanonicalResearchIdentity(
       {
         store: options?.compositionStore,
         skipCatalogueLookup: options?.skipCatalogueLookup,
+        skipCompositionLookup: true,
       },
     );
 

@@ -42,6 +42,7 @@ export const listManufacturersSchema = z.object({
   sortBy: z
     .enum(['name_asc', 'name_desc', 'newest', 'oldest', 'medicines_high', 'medicines_low', 'createdAt'])
     .optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
 });
 
 export type CreateManufacturerInput = z.infer<typeof createManufacturerSchema>;

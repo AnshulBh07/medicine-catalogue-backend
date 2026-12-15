@@ -74,25 +74,47 @@ export interface DailyShortageResult {
   items: FormattedShortageItem[];
 }
 
+const shortageItemInclude = {
+  medicine: {
+    select: {
+      id: true,
+      name: true,
+      form: true,
+      packQuantity: true,
+      packUnit: true,
+      imageUrl: true,
+      shortDescription: true,
+      composition: {
+        select: { id: true, displayText: true },
+      },
+      manufacturer: {
+        select: { id: true, name: true },
+      },
+      mr: {
+        select: {
+          id: true,
+          name: true,
+          company: true,
+          phone: true,
+          email: true,
+          active: true,
+        },
+      },
+    },
+  },
+  createdBy: {
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+    },
+  },
+} as const;
+
 function formatShortageItem(
   item: Prisma.ShortageItemGetPayload<{
-    include: {
-      medicine: {
-        include: {
-          manufacturer: true;
-          composition: true;
-          mr: true;
-        };
-      };
-      createdBy: {
-        select: {
-          id: true;
-          name: true;
-          email: true;
-          role: true;
-        };
-      };
-    };
+    include: typeof shortageItemInclude;
   }>,
 ): FormattedShortageItem {
   const dateStr = item.date instanceof Date ? item.date.toISOString().slice(0, 10) : String(item.date);
@@ -156,20 +178,8 @@ export const shortageService = {
     const targetDateStr = query.date || getIstDateString(now);
     const targetDate = parseDateToUtc(targetDateStr);
 
-    // 1. Calculate overall summary counts for target date (unfiltered by search/status)
-    const allDateItems = await db.shortageItem.findMany({
-      where: { date: targetDate },
-      select: { status: true },
-    });
+    const hasFilters = Boolean(query.status || query.search);
 
-    const summary: ShortageSummaryCounts = {
-      total: allDateItems.length,
-      pending: allDateItems.filter((i) => i.status === 'PENDING').length,
-      ordered: allDateItems.filter((i) => i.status === 'ORDERED').length,
-      completed: allDateItems.filter((i) => i.status === 'COMPLETED').length,
-    };
-
-    // 2. Build where filter for items list
     const where: Prisma.ShortageItemWhereInput = {
       date: targetDate,
     };
@@ -212,29 +222,79 @@ export const shortageService = {
       ];
     }
 
-    const items = await db.shortageItem.findMany({
-      where,
-      include: {
-        medicine: {
-          include: {
-            manufacturer: true,
-            composition: true,
-            mr: true,
-          },
+    // When unfiltered (default daily list), compute summary directly from the fetched items
+    // in a single query instead of scanning the same date twice.
+    if (!hasFilters) {
+      const items = await db.shortageItem.findMany({
+        where,
+        include: shortageItemInclude,
+        orderBy: [{ createdAt: 'asc' }],
+      });
+
+      let pending = 0;
+      let ordered = 0;
+      let completed = 0;
+      for (const item of items) {
+        if (item.status === 'PENDING') pending++;
+        else if (item.status === 'ORDERED') ordered++;
+        else if (item.status === 'COMPLETED') completed++;
+      }
+
+      return {
+        date: targetDateStr,
+        summary: {
+          total: items.length,
+          pending,
+          ordered,
+          completed,
         },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-          },
-        },
-      },
-      orderBy: [
-        { createdAt: 'asc' },
-      ],
-    });
+        items: items.map(formatShortageItem),
+      };
+    }
+
+    // When filtered, fetch unfiltered date summary (via groupBy when available) and filtered items in parallel
+    const summaryPromise: Promise<ShortageSummaryCounts> =
+      typeof db.shortageItem.groupBy === 'function'
+        ? db.shortageItem
+            .groupBy({
+              by: ['status'],
+              where: { date: targetDate },
+              _count: { _all: true },
+            })
+            .then((rows) => {
+              let total = 0;
+              let pending = 0;
+              let ordered = 0;
+              let completed = 0;
+              for (const row of rows) {
+                const count = row._count._all;
+                total += count;
+                if (row.status === 'PENDING') pending = count;
+                else if (row.status === 'ORDERED') ordered = count;
+                else if (row.status === 'COMPLETED') completed = count;
+              }
+              return { total, pending, ordered, completed };
+            })
+        : db.shortageItem
+            .findMany({
+              where: { date: targetDate },
+              select: { status: true },
+            })
+            .then((allDateItems) => ({
+              total: allDateItems.length,
+              pending: allDateItems.filter((i) => i.status === 'PENDING').length,
+              ordered: allDateItems.filter((i) => i.status === 'ORDERED').length,
+              completed: allDateItems.filter((i) => i.status === 'COMPLETED').length,
+            }));
+
+    const [summary, items] = await Promise.all([
+      summaryPromise,
+      db.shortageItem.findMany({
+        where,
+        include: shortageItemInclude,
+        orderBy: [{ createdAt: 'asc' }],
+      }),
+    ]);
 
     return {
       date: targetDateStr,
@@ -246,23 +306,7 @@ export const shortageService = {
   async getShortageItemById(id: string): Promise<FormattedShortageItem> {
     const item = await prisma.shortageItem.findUnique({
       where: { id },
-      include: {
-        medicine: {
-          include: {
-            manufacturer: true,
-            composition: true,
-            mr: true,
-          },
-        },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-          },
-        },
-      },
+      include: shortageItemInclude,
     });
 
     if (!item) {
@@ -291,11 +335,22 @@ export const shortageService = {
 
     const targetDate = parseDateToUtc(targetDateStr);
 
-    // Verify medicine exists and is active
-    const medicine = await db.medicine.findUnique({
-      where: { id: input.medicineId },
-      select: { id: true, name: true, active: true },
-    });
+    // Run independent medicine verification and duplicate check in parallel
+    const [medicine, existing] = await Promise.all([
+      db.medicine.findUnique({
+        where: { id: input.medicineId },
+        select: { id: true, name: true, active: true },
+      }),
+      db.shortageItem.findUnique({
+        where: {
+          medicineId_date: {
+            medicineId: input.medicineId,
+            date: targetDate,
+          },
+        },
+        select: { id: true },
+      }),
+    ]);
 
     if (!medicine) {
       throw new AppError(404, 'NOT_FOUND', 'Medicine not found');
@@ -308,16 +363,6 @@ export const shortageService = {
         'Cannot add an inactive medicine to the shortage list',
       );
     }
-
-    // Check for duplicate on the same day
-    const existing = await db.shortageItem.findUnique({
-      where: {
-        medicineId_date: {
-          medicineId: input.medicineId,
-          date: targetDate,
-        },
-      },
-    });
 
     if (existing) {
       throw new AppError(
@@ -338,23 +383,7 @@ export const shortageService = {
         status: (input.status as ShortageStatus) || 'PENDING',
         createdById: userId,
       },
-      include: {
-        medicine: {
-          include: {
-            manufacturer: true,
-            composition: true,
-            mr: true,
-          },
-        },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-          },
-        },
-      },
+      include: shortageItemInclude,
     });
 
     return formatShortageItem(created);
@@ -367,6 +396,7 @@ export const shortageService = {
   ): Promise<FormattedShortageItem> {
     const existing = await db.shortageItem.findUnique({
       where: { id },
+      select: { id: true },
     });
 
     if (!existing) {
@@ -398,23 +428,7 @@ export const shortageService = {
     const updated = await db.shortageItem.update({
       where: { id },
       data: updateData,
-      include: {
-        medicine: {
-          include: {
-            manufacturer: true,
-            composition: true,
-            mr: true,
-          },
-        },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            email: true,
-            role: true,
-          },
-        },
-      },
+      include: shortageItemInclude,
     });
 
     return formatShortageItem(updated);

@@ -4,14 +4,25 @@ import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import {
   formatCompositionDisplayText,
+  getCanonicalCompositionKey,
   type SaltStrengthItem,
 } from './composition.utils.js';
+import {
+  acquireAdvisoryXactLocks,
+  findExactMatchingComposition,
+  resolveSaltsAndCompositionSaltsBulk,
+} from './composition-resolution.service.js';
 import type {
   CreateCompositionInput,
   ListCompositionsInput,
   SaltItemInput,
   UpdateCompositionInput,
 } from './composition.schemas.js';
+
+const COMPOSITION_TX_OPTIONS = {
+  maxWait: 5_000,
+  timeout: 10_000,
+} as const;
 
 type CompositionSaltWithSalt = CompositionSalt & {
   salt: Pick<Salt, 'id' | 'name' | 'active'>;
@@ -90,98 +101,28 @@ const toPublicComposition = (composition: CompositionRecord): PublicComposition 
 });
 
 /**
- * Resolves salt items into active Salt records and CompositionSalt IDs.
+ * Bulk-resolves salt items into active Salt records and CompositionSalt IDs.
  */
 const resolveSaltsToCompositionSalts = async (
   tx: Prisma.TransactionClient,
   salts: SaltItemInput[],
-): Promise<{ compositionSaltIds: string[]; saltStrengthItems: SaltStrengthItem[] }> => {
-  const resolvedSalts: SaltStrengthItem[] = [];
+): Promise<{
+  compositionSaltIds: string[];
+  saltStrengthItems: SaltStrengthItem[];
+  anyCompSaltNewlyCreated: boolean;
+}> => {
+  const result = await resolveSaltsAndCompositionSaltsBulk(tx, salts, {
+    enableVerifiedSpellingMatch: false,
+    strictSaltIdLookup: true,
+    inactiveSaltErrorCode: 'INACTIVE_SALT_REFERENCE',
+    inactiveSaltMessage: (saltName) => `Cannot use deactivated salt '${saltName}' in composition`,
+  });
 
-  for (const item of salts) {
-    let saltRecord: { id: string; name: string; active: boolean } | null = null;
-
-    if (item.saltId) {
-      saltRecord = await tx.salt.findUnique({
-        where: { id: item.saltId },
-        select: { id: true, name: true, active: true },
-      });
-      if (!saltRecord) {
-        throw new AppError(404, 'SALT_NOT_FOUND', `Referenced salt with ID '${item.saltId}' was not found`);
-      }
-    } else if (item.name) {
-      const normalizedName = item.name.trim().replace(/\s+/g, ' ');
-      saltRecord = await tx.salt.findFirst({
-        where: { name: { equals: normalizedName, mode: 'insensitive' } },
-        select: { id: true, name: true, active: true },
-      });
-      if (!saltRecord) {
-        await tx.salt.createMany({
-          data: [{ name: normalizedName, active: true }],
-          skipDuplicates: true,
-        });
-        saltRecord = await tx.salt.findFirst({
-          where: { name: { equals: normalizedName, mode: 'insensitive' } },
-          select: { id: true, name: true, active: true },
-        });
-      }
-    }
-
-    if (!saltRecord) {
-      throw new AppError(400, 'INVALID_SALT_INPUT', 'Salt information missing');
-    }
-
-    if (!saltRecord.active) {
-      throw new AppError(409, 'INACTIVE_SALT_REFERENCE', `Cannot use deactivated salt '${saltRecord.name}' in composition`);
-    }
-
-    resolvedSalts.push({
-      saltId: saltRecord.id,
-      name: saltRecord.name,
-      amount: item.amount,
-      unit: item.unit as $Enums.CompositionSaltUnit,
-    });
-  }
-
-  // Ensure unique salt IDs within this single composition
-  const seenSaltIds = new Set<string>();
-  for (const s of resolvedSalts) {
-    if (seenSaltIds.has(s.saltId!)) {
-      throw new AppError(
-        400,
-        'DUPLICATE_SALT_IN_COMPOSITION',
-        `Duplicate salt '${s.name}' provided in composition. Each salt in a composition must be unique`,
-      );
-    }
-    seenSaltIds.add(s.saltId!);
-  }
-
-  const compositionSaltIds: string[] = [];
-  for (const item of resolvedSalts) {
-    let compSalt = await tx.compositionSalt.findFirst({
-      where: {
-        saltId: item.saltId!,
-        amount: item.amount,
-        unit: item.unit as $Enums.CompositionSaltUnit,
-      },
-      select: { id: true },
-    });
-
-    if (!compSalt) {
-      compSalt = await tx.compositionSalt.create({
-        data: {
-          saltId: item.saltId!,
-          amount: item.amount,
-          unit: item.unit as $Enums.CompositionSaltUnit,
-        },
-        select: { id: true },
-      });
-    }
-
-    compositionSaltIds.push(compSalt.id);
-  }
-
-  return { compositionSaltIds, saltStrengthItems: resolvedSalts };
+  return {
+    compositionSaltIds: result.compositionSaltIds,
+    saltStrengthItems: result.saltStrengthItems,
+    anyCompSaltNewlyCreated: result.anyCompSaltNewlyCreated,
+  };
 };
 
 export const listCompositions = async (
@@ -212,6 +153,7 @@ export const listCompositions = async (
     where,
     include: compositionSaltInclude,
     orderBy: { displayText: 'asc' },
+    ...(input.limit !== undefined ? { take: input.limit } : {}),
   });
 
   return compositions.map(toPublicComposition);
@@ -267,11 +209,13 @@ export const createComposition = async (
   return (db as unknown as typeof prisma).$transaction(async (tx) => {
     let compositionSaltIds: string[] = [];
     let saltStrengthItems: SaltStrengthItem[] = [];
+    let anyCompSaltNewlyCreated = false;
 
     if (input.salts && input.salts.length > 0) {
       const resolved = await resolveSaltsToCompositionSalts(tx, input.salts);
       compositionSaltIds = resolved.compositionSaltIds;
       saltStrengthItems = resolved.saltStrengthItems;
+      anyCompSaltNewlyCreated = resolved.anyCompSaltNewlyCreated;
     } else if (input.compositionSaltIds && input.compositionSaltIds.length > 0) {
       const existingCompSalts = await tx.compositionSalt.findMany({
         where: { id: { in: input.compositionSaltIds } },
@@ -310,62 +254,58 @@ export const createComposition = async (
     const canonicalDisplayText =
       input.displayText?.trim() || formatCompositionDisplayText(saltStrengthItems);
 
-    // Canonical order-independent duplicate check
-    const candidateCompositions = await tx.composition.findMany({
-      where: {
-        compositionSaltLinks: {
-          some: { compositionSaltId: { in: compositionSaltIds } },
-        },
-      },
-      include: {
-        compositionSaltLinks: { select: { compositionSaltId: true } },
-      },
-    });
+    if (!anyCompSaltNewlyCreated) {
+      // Canonical order-independent duplicate check (locked on canonical key if absent)
+      let exactMatch = await findExactMatchingComposition(tx, compositionSaltIds);
 
-    const exactMatch = candidateCompositions.find((c) => {
-      if (c.compositionSaltLinks.length !== compositionSaltIds.length) return false;
-      const linked = new Set(c.compositionSaltLinks.map((l) => l.compositionSaltId));
-      return compositionSaltIds.every((id) => linked.has(id));
-    });
-
-    if (exactMatch) {
-      if (exactMatch.active) {
-        throw duplicateCompositionError();
+      if (!exactMatch && saltStrengthItems.length > 0) {
+        const canonicalKey = getCanonicalCompositionKey(
+          saltStrengthItems.map((s) => ({
+            saltId: s.saltId!,
+            amount: s.amount,
+            unit: String(s.unit),
+          })),
+        );
+        await acquireAdvisoryXactLocks(tx, [`comp:${canonicalKey}`]);
+        exactMatch = await findExactMatchingComposition(tx, compositionSaltIds);
       }
-      // If inactive, reactivate and update description
-      await tx.composition.update({
-        where: { id: exactMatch.id },
-        data: { active: true, description: input.description ?? null, displayText: canonicalDisplayText },
-      });
-      const reactivated = await tx.composition.findUnique({
-        where: { id: exactMatch.id },
-        include: compositionSaltInclude,
-      });
-      return toPublicComposition(reactivated!);
+
+      if (exactMatch) {
+        if (exactMatch.active) {
+          throw duplicateCompositionError();
+        }
+        // If inactive, reactivate and update description in a single update+include round-trip
+        const reactivated = await tx.composition.update({
+          where: { id: exactMatch.id },
+          data: {
+            active: true,
+            description: input.description ?? null,
+            displayText: canonicalDisplayText,
+          },
+          include: compositionSaltInclude,
+        });
+        return toPublicComposition(reactivated);
+      }
     }
 
-    const createdComp = await tx.composition.create({
+    const fullCreated = await tx.composition.create({
       data: {
         displayText: canonicalDisplayText,
         description: input.description ?? null,
         active: true,
+        compositionSaltLinks: {
+          createMany: {
+            data: compositionSaltIds.map((compositionSaltId) => ({
+              compositionSaltId,
+            })),
+          },
+        },
       },
-    });
-
-    await tx.compositionCompositionSalt.createMany({
-      data: compositionSaltIds.map((compositionSaltId) => ({
-        compositionId: createdComp.id,
-        compositionSaltId,
-      })),
-    });
-
-    const fullCreated = await tx.composition.findUnique({
-      where: { id: createdComp.id },
       include: compositionSaltInclude,
     });
 
-    return toPublicComposition(fullCreated!);
-  });
+    return toPublicComposition(fullCreated);
+  }, COMPOSITION_TX_OPTIONS);
 };
 
 export const updateComposition = async (
@@ -376,7 +316,11 @@ export const updateComposition = async (
   return (db as unknown as typeof prisma).$transaction(async (tx) => {
     const existing = await tx.composition.findUnique({
       where: { id },
-      include: compositionSaltInclude,
+      select: {
+        id: true,
+        displayText: true,
+        _count: { select: { medicines: true } },
+      },
     });
 
     if (!existing) {
@@ -385,11 +329,13 @@ export const updateComposition = async (
 
     let compositionSaltIds: string[] | undefined;
     let saltStrengthItems: SaltStrengthItem[] | undefined;
+    let anyCompSaltNewlyCreated = false;
 
     if (input.salts && input.salts.length > 0) {
       const resolved = await resolveSaltsToCompositionSalts(tx, input.salts);
       compositionSaltIds = resolved.compositionSaltIds;
       saltStrengthItems = resolved.saltStrengthItems;
+      anyCompSaltNewlyCreated = resolved.anyCompSaltNewlyCreated;
     } else if (input.compositionSaltIds && input.compositionSaltIds.length > 0) {
       const existingCompSalts = await tx.compositionSalt.findMany({
         where: { id: { in: input.compositionSaltIds } },
@@ -431,27 +377,12 @@ export const updateComposition = async (
     }
 
     if (compositionSaltIds) {
-      // Prevent updateComposition from creating a duplicate composition formula
-      const candidateCompositions = await tx.composition.findMany({
-        where: {
-          id: { not: id },
-          compositionSaltLinks: {
-            some: { compositionSaltId: { in: compositionSaltIds } },
-          },
-        },
-        include: {
-          compositionSaltLinks: { select: { compositionSaltId: true } },
-        },
-      });
-
-      const duplicateComp = candidateCompositions.find((c) => {
-        if (c.compositionSaltLinks.length !== compositionSaltIds.length) return false;
-        const linked = new Set(c.compositionSaltLinks.map((l) => l.compositionSaltId));
-        return compositionSaltIds.every((csId) => linked.has(csId));
-      });
-
-      if (duplicateComp) {
-        throw duplicateCompositionError();
+      if (!anyCompSaltNewlyCreated) {
+        // Prevent updateComposition from creating a duplicate composition formula
+        const duplicateComp = await findExactMatchingComposition(tx, compositionSaltIds, id);
+        if (duplicateComp) {
+          throw duplicateCompositionError();
+        }
       }
 
       await tx.compositionCompositionSalt.deleteMany({
@@ -466,17 +397,13 @@ export const updateComposition = async (
       });
     }
 
-    await tx.composition.update({
+    const updated = await tx.composition.update({
       where: { id },
       data: {
         ...(nextDisplayText !== undefined ? { displayText: nextDisplayText } : {}),
         ...(input.description !== undefined ? { description: input.description } : {}),
         ...(input.active !== undefined ? { active: input.active } : {}),
       },
-    });
-
-    const updated = await tx.composition.findUnique({
-      where: { id },
       include: compositionSaltInclude,
     });
 
@@ -484,14 +411,14 @@ export const updateComposition = async (
       {
         compositionId: id,
         oldDisplayText: existing.displayText,
-        newDisplayText: updated?.displayText,
+        newDisplayText: updated.displayText,
         affectedMedicinesCount: existing._count?.medicines ?? 0,
       },
       'Updated composition formula and links',
     );
 
-    return toPublicComposition(updated!);
-  });
+    return toPublicComposition(updated);
+  }, COMPOSITION_TX_OPTIONS);
 };
 
 export const deleteComposition = async (
@@ -501,8 +428,9 @@ export const deleteComposition = async (
   return (db as unknown as typeof prisma).$transaction(async (tx) => {
     const existing = await tx.composition.findUnique({
       where: { id },
-      include: {
-        ...compositionSaltInclude,
+      select: {
+        id: true,
+        displayText: true,
         _count: { select: { medicines: true } },
       },
     });

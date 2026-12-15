@@ -125,15 +125,41 @@ export const getMonthlyAttendanceSummary = async (
 
   const employeeIds = employees.map((e) => e.id);
 
-  const records =
-    employeeIds.length > 0
-      ? await db.attendanceRecord.findMany({
+  // Today stats (IST business calendar). When querying the current IST month,
+  // reuse the already-fetched month records; otherwise fetch both ranges in parallel.
+  const todayStr = getIstDateString(now);
+  const todayDateUtc = parseDateStringToUTC(todayStr);
+  const isCurrentIstMonth = year === istNow.year && month === istNow.month;
+
+  let records: AttendanceRecord[] = [];
+  let todayRecords: AttendanceRecord[] = [];
+
+  if (employeeIds.length > 0) {
+    if (isCurrentIstMonth) {
+      records = await db.attendanceRecord.findMany({
+        where: {
+          userId: { in: employeeIds },
+          date: { gte: startDate, lte: endDate },
+        },
+      });
+      todayRecords = records.filter((rec) => formatDateToISO(rec.date) === todayStr);
+    } else {
+      [records, todayRecords] = await Promise.all([
+        db.attendanceRecord.findMany({
           where: {
             userId: { in: employeeIds },
             date: { gte: startDate, lte: endDate },
           },
-        })
-      : [];
+        }),
+        db.attendanceRecord.findMany({
+          where: {
+            userId: { in: employeeIds },
+            date: todayDateUtc,
+          },
+        }),
+      ]);
+    }
+  }
 
   // Group records by user
   const recordsByUser = new Map<string, AttendanceRecord[]>();
@@ -245,24 +271,6 @@ export const getMonthlyAttendanceSummary = async (
   const payablePercentage =
     totalWorkingDays > 0 ? Number(((totalPayableDays / totalWorkingDays) * 100).toFixed(1)) : 100;
 
-  // Today stats (IST business calendar). When querying the current IST month,
-  // reuse the already-fetched month records instead of running a duplicate DB query (OPT-03).
-  const todayStr = getIstDateString(now);
-  const todayDateUtc = parseDateStringToUTC(todayStr);
-
-  const isCurrentIstMonth = year === istNow.year && month === istNow.month;
-  const todayRecords =
-    employeeIds.length === 0
-      ? []
-      : isCurrentIstMonth
-        ? records.filter((rec) => formatDateToISO(rec.date) === todayStr)
-        : await db.attendanceRecord.findMany({
-            where: {
-              userId: { in: employeeIds },
-              date: todayDateUtc,
-            },
-          });
-
   let absentToday = 0;
   let halfDayToday = 0;
   let leaveToday = 0;
@@ -320,14 +328,6 @@ export const getEmployeeMonthlyAttendance = async (
   db: AttendanceStore = prisma,
   now: Date = new Date(),
 ): Promise<EmployeeAttendanceDetailResult> => {
-  const user = await db.user.findUnique({
-    where: { id: userId },
-  });
-
-  if (!user) {
-    throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
-  }
-
   const istNow = getIstDateParts(now);
   const year = query.year !== undefined ? Number(query.year) : istNow.year;
   const month = query.month !== undefined ? Number(query.month) : istNow.month;
@@ -335,13 +335,22 @@ export const getEmployeeMonthlyAttendance = async (
   const workingDays = getWorkingDaysInMonth(year, month);
   const { startDate, endDate } = getMonthDateRange(year, month);
 
-  const records = await db.attendanceRecord.findMany({
-    where: {
-      userId,
-      date: { gte: startDate, lte: endDate },
-    },
-    orderBy: { date: 'asc' },
-  });
+  const [user, records] = await Promise.all([
+    db.user.findUnique({
+      where: { id: userId },
+    }),
+    db.attendanceRecord.findMany({
+      where: {
+        userId,
+        date: { gte: startDate, lte: endDate },
+      },
+      orderBy: { date: 'asc' },
+    }),
+  ]);
+
+  if (!user) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
+  }
 
   const recByDate = new Map<string, AttendanceRecord>();
   for (const rec of records) {
@@ -593,15 +602,16 @@ export const deleteAttendance = async (
 
   if (identifier.userId && identifier.date) {
     const dateUtc = parseDateStringToUTC(identifier.date);
-    const user = await db.user.findUnique({ where: { id: identifier.userId } });
+    const [user] = await Promise.all([
+      db.user.findUnique({ where: { id: identifier.userId } }),
+      db.attendanceRecord.deleteMany({
+        where: {
+          userId: identifier.userId,
+          date: dateUtc,
+        },
+      }),
+    ]);
     const defaultStatus = user?.shiftType === 'HALF_DAY' ? 'HALF_DAY' : 'PRESENT';
-
-    await db.attendanceRecord.deleteMany({
-      where: {
-        userId: identifier.userId,
-        date: dateUtc,
-      },
-    });
 
     return { message: `Attendance reset to default ${defaultStatus}` };
   }

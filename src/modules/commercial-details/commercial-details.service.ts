@@ -89,16 +89,17 @@ export const getCommercialDetails = async (
   batchId: string,
   db: CommercialDetailsStore = prisma,
 ): Promise<PublicCommercialDetails> => {
-  const batch = await db.batch.findUnique({
-    where: { id: batchId },
-    select: { id: true, medicineId: true, batchNumber: true, manufacturingDate: true, expiryDate: true },
-  });
+  const [batch, details] = await Promise.all([
+    db.batch.findUnique({
+      where: { id: batchId },
+      select: { id: true },
+    }),
+    db.commercialDetails.findUnique({
+      where: { batchId },
+      include: commercialDetailsInclude,
+    }),
+  ]);
   if (!batch) throw batchNotFound();
-
-  const details = await db.commercialDetails.findUnique({
-    where: { batchId },
-    include: commercialDetailsInclude,
-  });
   if (!details) throw commercialDetailsNotFound();
   return toPublicCommercialDetails(details);
 };
@@ -109,16 +110,17 @@ export const createCommercialDetails = async (
   updatedBy: string,
   db: CommercialDetailsStore = prisma,
 ): Promise<PublicCommercialDetails> => {
-  const batch = await db.batch.findUnique({
-    where: { id: batchId },
-    select: { id: true, medicineId: true, batchNumber: true, manufacturingDate: true, expiryDate: true },
-  });
+  const [batch, existing] = await Promise.all([
+    db.batch.findUnique({
+      where: { id: batchId },
+      select: { id: true },
+    }),
+    db.commercialDetails.findUnique({
+      where: { batchId },
+      select: { id: true },
+    }),
+  ]);
   if (!batch) throw batchNotFound();
-
-  const existing = await db.commercialDetails.findUnique({
-    where: { batchId },
-    include: commercialDetailsInclude,
-  });
   if (existing) throw duplicateCommercialDetails();
 
   try {
@@ -152,7 +154,7 @@ export const updateCommercialDetails = async (
 ): Promise<PublicCommercialDetails> => {
   const existing = await db.commercialDetails.findUnique({
     where: { batchId },
-    include: commercialDetailsInclude,
+    select: { id: true },
   });
   if (!existing) throw commercialDetailsNotFound();
 
@@ -178,24 +180,33 @@ export const getCommercialDetailsForMedicine = async (
   medicineId: string,
   db = prisma,
 ): Promise<PublicCommercialDetails> => {
-  const medicine = await db.medicine.findUnique({
-    where: { id: medicineId },
-    select: { id: true, name: true },
-  });
+  const [medicine, latestBatch] = await Promise.all([
+    db.medicine.findUnique({
+      where: { id: medicineId },
+      select: { id: true, name: true },
+    }),
+    getLatestBatchWithCommercialDetailsForMedicine(medicineId, db),
+  ]);
   if (!medicine) throw medicineNotFound();
 
-  const latestBatch = await getLatestBatchWithCommercialDetailsForMedicine(medicineId, db);
   if (!latestBatch || !latestBatch.commercialDetails) {
     throw commercialDetailsNotFound();
   }
 
-  const details = await db.commercialDetails.findUnique({
-    where: { batchId: latestBatch.id },
-    include: commercialDetailsInclude,
+  const cd = latestBatch.commercialDetails;
+  return toPublicCommercialDetails({
+    ...cd,
+    batch: {
+      id: latestBatch.id,
+      batchNumber: latestBatch.batchNumber,
+      manufacturingDate: latestBatch.manufacturingDate,
+      expiryDate: latestBatch.expiryDate,
+      medicine: {
+        id: latestBatch.medicine?.id ?? medicine.id,
+        name: latestBatch.medicine?.name ?? medicine.name,
+      },
+    },
   });
-  if (!details) throw commercialDetailsNotFound();
-
-  return toPublicCommercialDetails(details);
 };
 
 export const createCommercialDetailsForMedicine = async (

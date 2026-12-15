@@ -227,23 +227,49 @@ export class MedicineAlternativeService {
       throw new AppError(400, 'BAD_REQUEST', 'A medicine cannot be an alternative to itself');
     }
 
-    // 1. Verify source medicine exists and is active
-    const sourceMedicine = await db.medicine.findUnique({
-      where: { id: input.sourceMedicineId },
-      select: medicineSelect,
-    });
+    // 1-3b. Execute independent validation reads concurrently via Promise.all
+    const [sourceMedicine, existingActiveCount, altMedicines, conflictingLinks] = await Promise.all([
+      db.medicine.findUnique({
+        where: { id: input.sourceMedicineId },
+        select: medicineSelect,
+      }),
+      db.medicineAlternative.count({
+        where: {
+          sourceMedicineId: input.sourceMedicineId,
+          alternativeMedicine: { active: true },
+        },
+      }),
+      db.medicine.findMany({
+        where: {
+          id: { in: uniqueAlternativeIds },
+          active: true,
+        },
+        select: medicineSelect,
+      }),
+      typeof db.medicineAlternative.findMany === 'function'
+        ? db.medicineAlternative.findMany({
+            where: {
+              OR: [
+                {
+                  sourceMedicineId: { in: uniqueAlternativeIds },
+                  alternativeMedicine: { active: true },
+                },
+                {
+                  sourceMedicineId: { in: uniqueAlternativeIds },
+                  alternativeMedicineId: input.sourceMedicineId,
+                },
+              ],
+            },
+            select: { sourceMedicineId: true, alternativeMedicineId: true },
+            take: 1,
+          })
+        : Promise.resolve([]),
+    ]);
+
     if (!sourceMedicine || !sourceMedicine.active) {
       throw new AppError(404, 'NOT_FOUND', 'Source medicine not found or inactive');
     }
 
-    // 2. Check if source medicine already has ACTIVE alternatives configured (AUD-018:
-    // soft-deleted/inactive target links must not permanently lock out creating new alternatives)
-    const existingActiveCount = await db.medicineAlternative.count({
-      where: {
-        sourceMedicineId: input.sourceMedicineId,
-        alternativeMedicine: { active: true },
-      },
-    });
     if (existingActiveCount > 0) {
       throw new AppError(
         409,
@@ -251,15 +277,6 @@ export class MedicineAlternativeService {
         'Approved alternatives already exist for this medicine. Please edit the existing entry.',
       );
     }
-
-    // 3. Verify all alternative medicines exist and are active
-    const altMedicines = await db.medicine.findMany({
-      where: {
-        id: { in: uniqueAlternativeIds },
-        active: true,
-      },
-      select: medicineSelect,
-    });
 
     if (altMedicines.length !== uniqueAlternativeIds.length) {
       throw new AppError(
@@ -269,25 +286,7 @@ export class MedicineAlternativeService {
       );
     }
 
-    // 3b. Block circular / chained recommendations (AUD-044):
-    // - No selected alternative may itself be marked "Do Not Use" with active alternatives
-    // - Source medicine may not already be listed as an approved alternative of a selected alternative
-    const conflictingLinks = await db.medicineAlternative.findMany({
-      where: {
-        OR: [
-          {
-            sourceMedicineId: { in: uniqueAlternativeIds },
-            alternativeMedicine: { active: true },
-          },
-          {
-            sourceMedicineId: { in: uniqueAlternativeIds },
-            alternativeMedicineId: input.sourceMedicineId,
-          },
-        ],
-      },
-      select: { sourceMedicineId: true, alternativeMedicineId: true },
-      take: 1,
-    });
+    // Block circular / chained recommendations (AUD-044)
     if (conflictingLinks.length > 0) {
       throw new AppError(
         400,
@@ -296,31 +295,68 @@ export class MedicineAlternativeService {
       );
     }
 
-    // 4. Create in transaction (cleaning up any orphaned links to inactive medicines first)
-    const createdItems = await db.$transaction(async (tx) => {
+    // 4. Bulk-create in transaction (cleaning up any orphaned links to inactive medicines first)
+    const createdRows = await db.$transaction(async (tx) => {
       await tx.medicineAlternative.deleteMany({
         where: { sourceMedicineId: input.sourceMedicineId },
       });
 
-      const items = [];
-      for (const altId of uniqueAlternativeIds) {
-        const item = await tx.medicineAlternative.create({
-          data: {
-            sourceMedicineId: input.sourceMedicineId,
-            alternativeMedicineId: altId,
-            createdById: userId,
-          },
-          include: {
-            sourceMedicine: { select: medicineSelect },
-            alternativeMedicine: { select: medicineSelect },
+      const altDelegate = tx.medicineAlternative as typeof tx.medicineAlternative & {
+        createManyAndReturn?: (args: {
+          data: Array<{
+            sourceMedicineId: string;
+            alternativeMedicineId: string;
+            createdById: string;
+          }>;
+          select: {
+            id: true;
+            alternativeMedicineId: true;
+            createdAt: true;
+            updatedAt: true;
+          };
+        }) => Promise<
+          Array<{
+            id: string;
+            alternativeMedicineId: string;
+            createdAt: Date;
+            updatedAt: Date;
+          }>
+        >;
+      };
+
+      const rowsData = uniqueAlternativeIds.map((altId) => ({
+        sourceMedicineId: input.sourceMedicineId,
+        alternativeMedicineId: altId,
+        createdById: userId,
+      }));
+
+      if (typeof altDelegate.createManyAndReturn === 'function') {
+        return altDelegate.createManyAndReturn({
+          data: rowsData,
+          select: {
+            id: true,
+            alternativeMedicineId: true,
+            createdAt: true,
+            updatedAt: true,
           },
         });
-        items.push(item);
       }
-      return items;
+
+      await tx.medicineAlternative.createMany({ data: rowsData });
+      return tx.medicineAlternative.findMany({
+        where: { sourceMedicineId: input.sourceMedicineId },
+        select: {
+          id: true,
+          alternativeMedicineId: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+        orderBy: { createdAt: 'asc' },
+      });
     });
 
     // 5. Send exactly one notification to all active users
+    const altMedById = new Map(altMedicines.map((m) => [m.id, m]));
     const altNames = altMedicines.map((m) => m.name);
     try {
       await NotificationService.createForRole(
@@ -345,34 +381,37 @@ export class MedicineAlternativeService {
       logger.warn({ err, sourceMedicineId: input.sourceMedicineId }, 'Failed to emit MEDICINE_ALTERNATIVE_CREATED notification');
     }
 
-    const first = createdItems[0];
+    const first = createdRows[0];
     if (!first) {
       throw new AppError(500, 'INTERNAL_SERVER_ERROR', 'Failed to create alternative items');
     }
 
     return {
       sourceMedicine: {
-        id: first.sourceMedicine.id,
-        name: first.sourceMedicine.name,
-        form: first.sourceMedicine.form,
-        packQuantity: Number(first.sourceMedicine.packQuantity),
-        packUnit: first.sourceMedicine.packUnit,
-        compositionText: first.sourceMedicine.composition.displayText,
-        active: first.sourceMedicine.active,
+        id: sourceMedicine.id,
+        name: sourceMedicine.name,
+        form: sourceMedicine.form,
+        packQuantity: Number(sourceMedicine.packQuantity),
+        packUnit: sourceMedicine.packUnit,
+        compositionText: sourceMedicine.composition.displayText,
+        active: sourceMedicine.active,
       },
-      alternatives: createdItems.map((item) => ({
-        id: item.id,
-        medicine: {
-          id: item.alternativeMedicine.id,
-          name: item.alternativeMedicine.name,
-          form: item.alternativeMedicine.form,
-          packQuantity: Number(item.alternativeMedicine.packQuantity),
-          packUnit: item.alternativeMedicine.packUnit,
-          compositionText: item.alternativeMedicine.composition.displayText,
-          active: item.alternativeMedicine.active,
-        },
-        createdAt: item.createdAt.toISOString(),
-      })),
+      alternatives: createdRows.map((item) => {
+        const altMed = altMedById.get(item.alternativeMedicineId)!;
+        return {
+          id: item.id,
+          medicine: {
+            id: altMed.id,
+            name: altMed.name,
+            form: altMed.form,
+            packQuantity: Number(altMed.packQuantity),
+            packUnit: altMed.packUnit,
+            compositionText: altMed.composition.displayText,
+            active: altMed.active,
+          },
+          createdAt: item.createdAt.toISOString(),
+        };
+      }),
       createdAt: first.createdAt.toISOString(),
       updatedAt: first.updatedAt.toISOString(),
     };
@@ -389,35 +428,53 @@ export class MedicineAlternativeService {
   ): Promise<PublicAlternativeGroup> {
     const uniqueAlternativeIds = [...new Set(input.alternativeMedicineIds)];
 
-    // 1. Verify source medicine exists
-    const sourceMedicine = await db.medicine.findUnique({
-      where: { id: sourceMedicineId },
-      select: medicineSelect,
-    });
-    if (!sourceMedicine || !sourceMedicine.active) {
-      throw new AppError(404, 'NOT_FOUND', 'Source medicine not found or inactive');
-    }
-
     if (uniqueAlternativeIds.includes(sourceMedicineId)) {
       throw new AppError(400, 'BAD_REQUEST', 'A medicine cannot be an alternative to itself');
     }
 
-    // 2. Check that alternatives currently exist for this source
-    const existingCount = await db.medicineAlternative.count({
-      where: { sourceMedicineId },
-    });
+    // 1-3b. Execute independent validation reads concurrently via Promise.all
+    const [sourceMedicine, existingCount, altMedicines, conflictingLinks] = await Promise.all([
+      db.medicine.findUnique({
+        where: { id: sourceMedicineId },
+        select: medicineSelect,
+      }),
+      db.medicineAlternative.count({
+        where: { sourceMedicineId },
+      }),
+      db.medicine.findMany({
+        where: {
+          id: { in: uniqueAlternativeIds },
+          active: true,
+        },
+        select: medicineSelect,
+      }),
+      typeof db.medicineAlternative.findMany === 'function'
+        ? db.medicineAlternative.findMany({
+            where: {
+              OR: [
+                {
+                  sourceMedicineId: { in: uniqueAlternativeIds },
+                  alternativeMedicine: { active: true },
+                },
+                {
+                  sourceMedicineId: { in: uniqueAlternativeIds },
+                  alternativeMedicineId: sourceMedicineId,
+                },
+              ],
+            },
+            select: { sourceMedicineId: true, alternativeMedicineId: true },
+            take: 1,
+          })
+        : Promise.resolve([]),
+    ]);
+
+    if (!sourceMedicine || !sourceMedicine.active) {
+      throw new AppError(404, 'NOT_FOUND', 'Source medicine not found or inactive');
+    }
+
     if (existingCount === 0) {
       throw new AppError(404, 'NOT_FOUND', 'No existing alternatives found for this medicine');
     }
-
-    // 3. Verify all alternative medicines exist and are active
-    const altMedicines = await db.medicine.findMany({
-      where: {
-        id: { in: uniqueAlternativeIds },
-        active: true,
-      },
-      select: medicineSelect,
-    });
 
     if (altMedicines.length !== uniqueAlternativeIds.length) {
       throw new AppError(
@@ -427,23 +484,7 @@ export class MedicineAlternativeService {
       );
     }
 
-    // 3b. Block circular / chained recommendations (AUD-044)
-    const conflictingLinks = await db.medicineAlternative.findMany({
-      where: {
-        OR: [
-          {
-            sourceMedicineId: { in: uniqueAlternativeIds },
-            alternativeMedicine: { active: true },
-          },
-          {
-            sourceMedicineId: { in: uniqueAlternativeIds },
-            alternativeMedicineId: sourceMedicineId,
-          },
-        ],
-      },
-      select: { sourceMedicineId: true, alternativeMedicineId: true },
-      take: 1,
-    });
+    // Block circular / chained recommendations (AUD-044)
     if (conflictingLinks.length > 0) {
       throw new AppError(
         400,
@@ -452,31 +493,68 @@ export class MedicineAlternativeService {
       );
     }
 
-    // 4. Update atomically in transaction
-    const createdItems = await db.$transaction(async (tx) => {
+    // 4. Bulk-update atomically in transaction
+    const createdRows = await db.$transaction(async (tx) => {
       await tx.medicineAlternative.deleteMany({
         where: { sourceMedicineId },
       });
 
-      const items = [];
-      for (const altId of uniqueAlternativeIds) {
-        const item = await tx.medicineAlternative.create({
-          data: {
-            sourceMedicineId,
-            alternativeMedicineId: altId,
-            createdById: userId,
-          },
-          include: {
-            sourceMedicine: { select: medicineSelect },
-            alternativeMedicine: { select: medicineSelect },
+      const altDelegate = tx.medicineAlternative as typeof tx.medicineAlternative & {
+        createManyAndReturn?: (args: {
+          data: Array<{
+            sourceMedicineId: string;
+            alternativeMedicineId: string;
+            createdById: string;
+          }>;
+          select: {
+            id: true;
+            alternativeMedicineId: true;
+            createdAt: true;
+            updatedAt: true;
+          };
+        }) => Promise<
+          Array<{
+            id: string;
+            alternativeMedicineId: string;
+            createdAt: Date;
+            updatedAt: Date;
+          }>
+        >;
+      };
+
+      const rowsData = uniqueAlternativeIds.map((altId) => ({
+        sourceMedicineId,
+        alternativeMedicineId: altId,
+        createdById: userId,
+      }));
+
+      if (typeof altDelegate.createManyAndReturn === 'function') {
+        return altDelegate.createManyAndReturn({
+          data: rowsData,
+          select: {
+            id: true,
+            alternativeMedicineId: true,
+            createdAt: true,
+            updatedAt: true,
           },
         });
-        items.push(item);
       }
-      return items;
+
+      await tx.medicineAlternative.createMany({ data: rowsData });
+      return tx.medicineAlternative.findMany({
+        where: { sourceMedicineId },
+        select: {
+          id: true,
+          alternativeMedicineId: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+        orderBy: { createdAt: 'asc' },
+      });
     });
 
     // 5. Send notification
+    const altMedById = new Map(altMedicines.map((m) => [m.id, m]));
     const altNames = altMedicines.map((m) => m.name);
     try {
       await NotificationService.createForRole(
@@ -501,34 +579,37 @@ export class MedicineAlternativeService {
       logger.warn({ err, sourceMedicineId }, 'Failed to emit MEDICINE_ALTERNATIVE_UPDATED notification');
     }
 
-    const first = createdItems[0];
+    const first = createdRows[0];
     if (!first) {
       throw new AppError(500, 'INTERNAL_SERVER_ERROR', 'Failed to update alternative items');
     }
 
     return {
       sourceMedicine: {
-        id: first.sourceMedicine.id,
-        name: first.sourceMedicine.name,
-        form: first.sourceMedicine.form,
-        packQuantity: Number(first.sourceMedicine.packQuantity),
-        packUnit: first.sourceMedicine.packUnit,
-        compositionText: first.sourceMedicine.composition.displayText,
-        active: first.sourceMedicine.active,
+        id: sourceMedicine.id,
+        name: sourceMedicine.name,
+        form: sourceMedicine.form,
+        packQuantity: Number(sourceMedicine.packQuantity),
+        packUnit: sourceMedicine.packUnit,
+        compositionText: sourceMedicine.composition.displayText,
+        active: sourceMedicine.active,
       },
-      alternatives: createdItems.map((item) => ({
-        id: item.id,
-        medicine: {
-          id: item.alternativeMedicine.id,
-          name: item.alternativeMedicine.name,
-          form: item.alternativeMedicine.form,
-          packQuantity: Number(item.alternativeMedicine.packQuantity),
-          packUnit: item.alternativeMedicine.packUnit,
-          compositionText: item.alternativeMedicine.composition.displayText,
-          active: item.alternativeMedicine.active,
-        },
-        createdAt: item.createdAt.toISOString(),
-      })),
+      alternatives: createdRows.map((item) => {
+        const altMed = altMedById.get(item.alternativeMedicineId)!;
+        return {
+          id: item.id,
+          medicine: {
+            id: altMed.id,
+            name: altMed.name,
+            form: altMed.form,
+            packQuantity: Number(altMed.packQuantity),
+            packUnit: altMed.packUnit,
+            compositionText: altMed.composition.displayText,
+            active: altMed.active,
+          },
+          createdAt: item.createdAt.toISOString(),
+        };
+      }),
       createdAt: first.createdAt.toISOString(),
       updatedAt: first.updatedAt.toISOString(),
     };

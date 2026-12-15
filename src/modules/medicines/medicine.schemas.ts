@@ -288,6 +288,7 @@ export const listMedicinesSchema = z.object({
   maxMrp: z.coerce.number().min(0).optional(),
   sortBy: medicineSortFieldSchema.default('name').optional(),
   sortOrder: sortOrderSchema.default('asc').optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
   includeInactive: z.enum(['true', 'false']).default('false').transform((value) => value === 'true'),
 });
 

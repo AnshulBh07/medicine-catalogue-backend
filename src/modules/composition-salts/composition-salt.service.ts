@@ -2,6 +2,7 @@ import type { $Enums, CompositionSalt, Salt } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
 import { prisma } from '../../lib/prisma.js';
 import { formatCompositionDisplayText } from '../compositions/composition.utils.js';
+import { bulkUpdateCompositionDisplayTexts } from '../compositions/composition-resolution.service.js';
 import type {
   CreateCompositionSaltInput,
   ListCompositionSaltsInput,
@@ -237,8 +238,12 @@ export const updateCompositionSalt = async (
       }
     }
 
+    let prefetchedLinkedCompositions:
+      | Awaited<ReturnType<NonNullable<CompositionSaltStore['composition']>['findMany']>>
+      | null = null;
+
     if (input.saltId !== undefined && input.saltId !== existing.saltId && store.composition) {
-      const linkedForDupCheck = await store.composition.findMany({
+      prefetchedLinkedCompositions = await store.composition.findMany({
         where: {
           compositionSaltLinks: {
             some: { compositionSaltId: id },
@@ -256,7 +261,7 @@ export const updateCompositionSalt = async (
           },
         },
       });
-      for (const comp of linkedForDupCheck) {
+      for (const comp of prefetchedLinkedCompositions) {
         const hasConflictSalt = comp.compositionSaltLinks.some((link) => {
           const linkCompSaltId = link.compositionSaltId ?? link.compositionSalt.id;
           return linkCompSaltId !== id && link.compositionSalt.salt.id === input.saltId;
@@ -282,53 +287,56 @@ export const updateCompositionSalt = async (
     });
 
     // F-038A: Keep linked Composition.displayText atomically synchronized
+    // Reuse prefetchedLinkedCompositions when already fetched during duplicate validation.
     if (store.composition) {
-      const linkedCompositions = await store.composition.findMany({
-        where: {
-          compositionSaltLinks: {
-            some: { compositionSaltId: id },
+      const linkedCompositions =
+        prefetchedLinkedCompositions ??
+        (await store.composition.findMany({
+          where: {
+            compositionSaltLinks: {
+              some: { compositionSaltId: id },
+            },
           },
-        },
-        include: {
-          compositionSaltLinks: {
-            include: {
-              compositionSalt: {
-                include: {
-                  salt: { select: { id: true, name: true } },
+          include: {
+            compositionSaltLinks: {
+              include: {
+                compositionSalt: {
+                  include: {
+                    salt: { select: { id: true, name: true } },
+                  },
                 },
               },
             },
           },
-        },
-      });
+        }));
 
       const updatesToRun: Array<{ id: string; displayText: string }> = [];
       for (const comp of linkedCompositions) {
         const nextDisplayText = formatCompositionDisplayText(
-          comp.compositionSaltLinks.map((link) => ({
-            saltId: link.compositionSalt.salt.id,
-            name: link.compositionSalt.salt.name,
-            amount: link.compositionSalt.amount,
-            unit: link.compositionSalt.unit,
-          })),
+          comp.compositionSaltLinks.map((link) => {
+            const linkCompSaltId = link.compositionSaltId ?? link.compositionSalt.id;
+            if (linkCompSaltId === id) {
+              return {
+                saltId: record.salt.id,
+                name: record.salt.name,
+                amount: record.amount,
+                unit: record.unit,
+              };
+            }
+            return {
+              saltId: link.compositionSalt.salt.id,
+              name: link.compositionSalt.salt.name,
+              amount: link.compositionSalt.amount,
+              unit: link.compositionSalt.unit,
+            };
+          }),
         );
         if (nextDisplayText) {
           updatesToRun.push({ id: comp.id, displayText: nextDisplayText });
         }
       }
 
-      const CHUNK_SIZE = 20;
-      for (let i = 0; i < updatesToRun.length; i += CHUNK_SIZE) {
-        const chunk = updatesToRun.slice(i, i + CHUNK_SIZE);
-        await Promise.all(
-          chunk.map((u) =>
-            store.composition!.update({
-              where: { id: u.id },
-              data: { displayText: u.displayText },
-            }),
-          ),
-        );
-      }
+      await bulkUpdateCompositionDisplayTexts(store as never, updatesToRun);
     }
 
     return toPublicCompositionSalt(record);

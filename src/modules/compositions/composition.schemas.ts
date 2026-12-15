@@ -69,6 +69,7 @@ export const compositionIdSchema = z.object({
 
 export const listCompositionsSchema = z.object({
   search: z.string().trim().optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
   includeInactive: z
     .enum(['true', 'false'])
     .default('false')
