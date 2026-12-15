@@ -27,9 +27,33 @@ export const GEMINI_ERROR_CODES = [
 
 export type GeminiErrorCode = (typeof GEMINI_ERROR_CODES)[number];
 
+export const GEMINI_TERMINATION_REASONS = [
+  'SUCCESS',
+  'CLIENT_CANCELLED',
+  'ATTEMPT_TIMEOUT',
+  'DEADLINE_EXCEEDED',
+  'QUEUE_TIMEOUT',
+  'CONCURRENCY_REJECTED',
+  'PROVIDER_RATE_LIMITED',
+  'PROVIDER_QUOTA_EXHAUSTED',
+  'PROVIDER_MODEL_UNAVAILABLE',
+  'PROVIDER_NETWORK_ERROR',
+  'PROVIDER_TIMEOUT',
+  'PROVIDER_AUTH_ERROR',
+  'PROVIDER_INVALID_REQUEST',
+  'PROVIDER_ERROR',
+  'RESPONSE_VALIDATION_ERROR',
+  'AI_DISABLED',
+  'AI_NOT_CONFIGURED',
+  'UNKNOWN_ERROR',
+] as const;
+
+export type GeminiTerminationReason = (typeof GEMINI_TERMINATION_REASONS)[number];
+
 export interface GeminiProviderErrorOptions {
   statusCode: number;
   category?: GeminiErrorCategory;
+  terminationReason?: GeminiTerminationReason;
   retryable?: boolean;
   fallbackEligible?: boolean;
   providerStatus?: number;
@@ -42,12 +66,26 @@ export interface GeminiProviderErrorOptions {
 
 export interface GeminiSafeErrorDetails {
   category: GeminiErrorCategory;
+  terminationReason?: GeminiTerminationReason;
   retryable: boolean;
   alreadyRetried: boolean;
   retryAfterMs?: number;
   invalidModelConfig?: boolean;
   configError?: boolean;
 }
+
+const DEFAULT_TERMINATION_REASON_BY_CODE: Record<GeminiErrorCode, GeminiTerminationReason> = {
+  AI_DISABLED: 'AI_DISABLED',
+  AI_NOT_CONFIGURED: 'AI_NOT_CONFIGURED',
+  AI_AUTH_ERROR: 'PROVIDER_AUTH_ERROR',
+  AI_RATE_LIMITED: 'PROVIDER_RATE_LIMITED',
+  AI_QUOTA_EXCEEDED: 'PROVIDER_QUOTA_EXHAUSTED',
+  AI_TIMEOUT: 'ATTEMPT_TIMEOUT',
+  AI_MODEL_UNAVAILABLE: 'PROVIDER_MODEL_UNAVAILABLE',
+  AI_NETWORK_ERROR: 'PROVIDER_NETWORK_ERROR',
+  AI_INVALID_RESPONSE: 'RESPONSE_VALIDATION_ERROR',
+  AI_PROVIDER_ERROR: 'PROVIDER_ERROR',
+};
 
 const DEFAULT_CATEGORY_BY_CODE: Record<GeminiErrorCode, GeminiErrorCategory> = {
   AI_DISABLED: 'INVALID_REQUEST',
@@ -65,6 +103,7 @@ const DEFAULT_CATEGORY_BY_CODE: Record<GeminiErrorCode, GeminiErrorCategory> = {
 export class GeminiProviderError extends Error {
   public readonly code: GeminiErrorCode;
   public readonly category: GeminiErrorCategory;
+  public readonly terminationReason: GeminiTerminationReason;
   public readonly statusCode: number;
   public readonly retryable: boolean;
   public readonly fallbackEligible: boolean;
@@ -84,6 +123,8 @@ export class GeminiProviderError extends Error {
     this.name = 'GeminiProviderError';
     this.code = code;
     this.category = options.category ?? DEFAULT_CATEGORY_BY_CODE[code];
+    this.terminationReason =
+      options.terminationReason ?? DEFAULT_TERMINATION_REASON_BY_CODE[code];
     this.statusCode = options.statusCode;
     this.retryable = options.retryable ?? false;
     this.fallbackEligible = options.fallbackEligible ?? false;
@@ -98,10 +139,12 @@ export class GeminiProviderError extends Error {
   public withExecutionMeta(meta: {
     attempts: number;
     fallbackUsed?: boolean;
+    terminationReason?: GeminiTerminationReason;
   }): GeminiProviderError {
     return new GeminiProviderError(this.code, this.message, {
       statusCode: this.statusCode,
       category: this.category,
+      terminationReason: meta.terminationReason ?? this.terminationReason,
       retryable: this.retryable,
       fallbackEligible: this.fallbackEligible,
       providerStatus: this.providerStatus,
@@ -116,6 +159,7 @@ export class GeminiProviderError extends Error {
   public toAppErrorDetails(): GeminiSafeErrorDetails {
     return {
       category: this.category,
+      terminationReason: this.terminationReason,
       retryable: this.retryable,
       alreadyRetried: Boolean(
         (this.attempts !== undefined && this.attempts > 1) ||
@@ -491,6 +535,7 @@ export const classifyAndSanitizeGeminiError = (
     return new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled', {
       statusCode: 504,
       category: 'REQUEST_TIMEOUT',
+      terminationReason: 'CLIENT_CANCELLED',
       retryable: false,
       fallbackEligible: false,
     });
@@ -503,6 +548,7 @@ export const classifyAndSanitizeGeminiError = (
       {
         statusCode: 504,
         category: 'REQUEST_TIMEOUT',
+        terminationReason: 'ATTEMPT_TIMEOUT',
         retryable: false,
         fallbackEligible: false,
       },
@@ -517,6 +563,7 @@ export const classifyAndSanitizeGeminiError = (
       {
         statusCode: 504,
         category: 'REQUEST_TIMEOUT',
+        terminationReason: errorName === 'AbortError' ? 'CLIENT_CANCELLED' : 'ATTEMPT_TIMEOUT',
         retryable: false,
         fallbackEligible: false,
       },
@@ -580,6 +627,7 @@ export const classifyAndSanitizeGeminiError = (
         {
           statusCode: 502,
           category: 'INVALID_REQUEST',
+          terminationReason: 'PROVIDER_INVALID_REQUEST',
           retryable: false,
           fallbackEligible: false,
           providerStatus,
@@ -609,6 +657,7 @@ export const classifyAndSanitizeGeminiError = (
         {
           statusCode: 504,
           category: 'REQUEST_TIMEOUT',
+          terminationReason: 'PROVIDER_TIMEOUT',
           retryable: true,
           fallbackEligible: true,
           providerStatus,
@@ -778,6 +827,7 @@ export const classifyAndSanitizeGeminiError = (
     {
       statusCode: 502,
       category: 'UNKNOWN_ERROR',
+      terminationReason: 'UNKNOWN_ERROR',
       retryable: false,
       fallbackEligible: false,
     },

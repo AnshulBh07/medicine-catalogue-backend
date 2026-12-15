@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { AppError } from '../../common/errors/app-error.js';
 import { logger as defaultLogger } from '../../lib/logger.js';
 import { GeminiProviderError } from '../../services/ai/gemini.errors.js';
@@ -47,6 +48,14 @@ import {
 
 export const MEDICINE_RESEARCH_TEMPERATURE = 0;
 export const MEDICINE_RESEARCH_MAX_OUTPUT_TOKENS = 4096;
+/**
+ * Per-attempt timeout budget for grounded medicine research synthesis.
+ * Medicine research prompts include regulatory monographs + a 20-field JSON schema and routinely
+ * require 12-22s on Gemini; allowing up to 25s per attempt (strictly bounded by the provider's
+ * overall GEMINI_REQUEST_DEADLINE_MS, default 30s) avoids premature 15s attempt aborts while
+ * preserving room for fast-fail retries and fallback within the single overall deadline.
+ */
+export const MEDICINE_RESEARCH_ATTEMPT_TIMEOUT_MS = 25_000;
 export const MEDICINE_RESEARCH_PRIVACY_NOTICE =
   'Only medicine formulation identity fields (canonical active composition, dosage form, route, concentration, and optional brand/manufacturer) were sent for authoritative regulatory monograph lookup (FDA OpenFDA / NIH DailyMed) and structured synthesis. No user, pharmacy, or commercial data was transmitted.';
 
@@ -105,6 +114,8 @@ export interface MedicineResearchDependencies {
   useGeminiGoogleSearch?: boolean;
   logger?: GeminiProviderLogger;
   signal?: AbortSignal;
+  correlationId?: string;
+  receivedAt?: string;
 }
 
 function stripJsonCodeFences(rawText: string): string {
@@ -219,24 +230,30 @@ export class MedicineResearchService {
 
   public async researchMedicine(
     input: MedicineResearchRequestInput,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; correlationId?: string; receivedAt?: string },
   ): Promise<MedicineResearchResponse> {
+    const startedAt = this.now();
+    const correlationId = options?.correlationId ?? crypto.randomUUID();
+    const receivedAt = options?.receivedAt ?? new Date(startedAt).toISOString();
+
     if (!this.provider.isEnabled()) {
+      this.log.warn(
+        {
+          event: 'medicine_research.lookup.terminated',
+          correlationId,
+          receivedAt,
+          totalDurationMs: Math.max(0, this.now() - startedAt),
+          terminationReason: 'AI_DISABLED',
+        },
+        'Medicine research rejected because Gemini AI provider is disabled',
+      );
       throw new AppError(
         503,
         'AI_DISABLED',
         'Gemini AI medicine research is currently disabled in server configuration.',
-        { category: 'INVALID_REQUEST', retryable: false, alreadyRetried: false, configError: true },
-      );
-    }
-
-    if (!this.provider.isConfigured()) {
-      throw new AppError(
-        503,
-        'AI_NOT_CONFIGURED',
-        'Gemini AI provider is not configured on the server.',
         {
-          category: 'AUTHENTICATION_ERROR',
+          category: 'INVALID_REQUEST',
+          terminationReason: 'AI_DISABLED',
           retryable: false,
           alreadyRetried: false,
           configError: true,
@@ -244,11 +261,37 @@ export class MedicineResearchService {
       );
     }
 
-    const startedAt = this.now();
+    if (!this.provider.isConfigured()) {
+      this.log.warn(
+        {
+          event: 'medicine_research.lookup.terminated',
+          correlationId,
+          receivedAt,
+          totalDurationMs: Math.max(0, this.now() - startedAt),
+          terminationReason: 'AI_NOT_CONFIGURED',
+        },
+        'Medicine research rejected because Gemini AI provider is not configured',
+      );
+      throw new AppError(
+        503,
+        'AI_NOT_CONFIGURED',
+        'Gemini AI provider is not configured on the server.',
+        {
+          category: 'AUTHENTICATION_ERROR',
+          terminationReason: 'AI_NOT_CONFIGURED',
+          retryable: false,
+          alreadyRetried: false,
+          configError: true,
+        },
+      );
+    }
+
+    const identityStartedAt = this.now();
     const identity = await buildCanonicalResearchIdentity(input, {
       compositionStore: this.compositionStore,
       skipCatalogueLookup: this.skipCatalogueLookup,
     });
+    const identityDurationMs = Math.max(0, this.now() - identityStartedAt);
 
     // 1. Check persistent cache (unless explicitly bypassed)
     if (this.cacheStore && !input.bypassCache) {
@@ -263,13 +306,20 @@ export class MedicineResearchService {
         this.log.info(
           {
             event: 'medicine_research.cache.hit',
+            correlationId,
+            receivedAt,
             cacheKey: identity.cacheKey,
             keyType: identity.keyType,
             dosageForm: identity.dosageForm,
             route: identity.route,
+            cacheHit: true,
+            singleFlightHit: false,
             researchStatus: cached.researchStatus,
             researchScope: cached.researchScope,
+            identityDurationMs,
             durationMs,
+            totalDurationMs: durationMs,
+            terminationReason: 'CACHE_HIT',
           },
           'Medicine research served from persistent canonical formulation cache',
         );
@@ -299,18 +349,30 @@ export class MedicineResearchService {
     //    Uses decoupled per-caller abort isolation so one client disconnecting never aborts another caller.
     const inFlightKey = `${identity.cacheKey}|${this.useGeminiGoogleSearch ? 'gs' : 'reg'}`;
     if (!input.bypassCache) {
+      let singleFlightHit = false;
       return this.singleFlight.run(
         inFlightKey,
         (sharedSignal) =>
-          this.executeFreshResearch(input, identity, startedAt, { signal: sharedSignal }),
+          this.executeFreshResearch(input, identity, startedAt, {
+            signal: sharedSignal,
+            correlationId,
+            receivedAt,
+            identityDurationMs,
+            singleFlightHit: false,
+          }),
         {
           signal: options?.signal,
           onCoalesced: () => {
+            singleFlightHit = true;
             this.log.info(
               {
                 event: 'medicine_research.lookup.coalesced',
+                correlationId,
+                receivedAt,
                 cacheKey: identity.cacheKey,
                 keyType: identity.keyType,
+                cacheHit: false,
+                singleFlightHit,
               },
               'Coalescing concurrent identical medicine research request onto in-flight lookup',
             );
@@ -319,21 +381,86 @@ export class MedicineResearchService {
       );
     }
 
-    return this.executeFreshResearch(input, identity, startedAt, options);
+    return this.executeFreshResearch(input, identity, startedAt, {
+      signal: options?.signal,
+      correlationId,
+      receivedAt,
+      identityDurationMs,
+      singleFlightHit: false,
+    });
   }
 
   private async executeFreshResearch(
     input: MedicineResearchRequestInput,
     identity: CanonicalResearchIdentity,
     startedAt: number,
-    options?: { signal?: AbortSignal },
+    options?: {
+      signal?: AbortSignal;
+      correlationId?: string;
+      receivedAt?: string;
+      identityDurationMs?: number;
+      singleFlightHit?: boolean;
+    },
   ): Promise<MedicineResearchResponse> {
+    const correlationId = options?.correlationId ?? crypto.randomUUID();
+    const receivedAt = options?.receivedAt ?? new Date(startedAt).toISOString();
+    const identityDurationMs = options?.identityDurationMs ?? 0;
+
+    if (options?.signal?.aborted) {
+      this.log.warn(
+        {
+          event: 'medicine_research.lookup.terminated',
+          correlationId,
+          receivedAt,
+          cacheKey: identity.cacheKey,
+          cacheHit: false,
+          singleFlightHit: Boolean(options?.singleFlightHit),
+          totalDurationMs: Math.max(0, this.now() - startedAt),
+          terminationReason: 'CLIENT_CANCELLED',
+        },
+        'Medicine research cancelled by client before regulatory retrieval',
+      );
+      throw new AppError(504, 'AI_TIMEOUT', 'Request was cancelled by client.', {
+        category: 'REQUEST_TIMEOUT',
+        terminationReason: 'CLIENT_CANCELLED',
+        retryable: false,
+        alreadyRetried: false,
+      });
+    }
+
     let retrieval: RegulatoryRetrievalResult | null = null;
+    let retrievalDurationMs = 0;
     if (!this.useGeminiGoogleSearch) {
+      const retrievalStartedAt = this.now();
       retrieval = await this.retriever.retrieveAuthoritativeMonographs(input, {
         signal: options?.signal,
         identity,
       });
+      retrievalDurationMs = Math.max(0, this.now() - retrievalStartedAt);
+
+      if (options?.signal?.aborted) {
+        this.log.warn(
+          {
+            event: 'medicine_research.lookup.terminated',
+            correlationId,
+            receivedAt,
+            cacheKey: identity.cacheKey,
+            cacheHit: false,
+            singleFlightHit: Boolean(options?.singleFlightHit),
+            identityDurationMs,
+            retrievalDurationMs,
+            totalDurationMs: Math.max(0, this.now() - startedAt),
+            terminationReason: 'CLIENT_CANCELLED',
+          },
+          'Medicine research cancelled by client during regulatory retrieval',
+        );
+        throw new AppError(504, 'AI_TIMEOUT', 'Request was cancelled by client.', {
+          category: 'REQUEST_TIMEOUT',
+          terminationReason: 'CLIENT_CANCELLED',
+          retryable: false,
+          alreadyRetried: false,
+        });
+      }
 
       // Never fall back to ungrounded model memory when 0 authoritative external sources were retrieved
       // Never cache UNAVAILABLE outcomes so future lookups can retry when monographs become available
@@ -356,9 +483,17 @@ export class MedicineResearchService {
         this.log.info(
           {
             event: 'medicine_research.lookup.no_authoritative_sources',
+            correlationId,
+            receivedAt,
             cacheKey: identity.cacheKey,
             model: this.provider.getModel(),
+            cacheHit: false,
+            singleFlightHit: Boolean(options?.singleFlightHit),
+            identityDurationMs,
+            retrievalDurationMs,
             durationMs,
+            totalDurationMs: durationMs,
+            terminationReason: 'NO_AUTHORITATIVE_SOURCES',
             queriesExecuted: retrieval.queriesExecuted.length,
             providerErrors: retrieval.providerErrors ?? 0,
             searchedProviders: retrieval.searchedProviders ?? [],
@@ -397,6 +532,8 @@ export class MedicineResearchService {
     this.log.info(
       {
         event: 'medicine_research.lookup.started',
+        correlationId,
+        receivedAt,
         cacheKey: identity.cacheKey,
         keyType: identity.keyType,
         dosageForm: identity.dosageForm,
@@ -405,14 +542,19 @@ export class MedicineResearchService {
         promptVersion: MEDICINE_RESEARCH_PROMPT_VERSION,
         groundingMode: this.useGeminiGoogleSearch ? 'gemini_google_search' : 'openfda_dailymed',
         retrievedDocCount: retrieval?.documents.length ?? 0,
+        promptChars: userPrompt.length,
         hasSalts: identity.salts.length > 0,
         hasManufacturer: Boolean(identity.secondaryManufacturerName),
         cacheHit: false,
+        singleFlightHit: Boolean(options?.singleFlightHit),
+        identityDurationMs,
+        retrievalDurationMs,
       },
       'Starting grounded Gemini medicine information research',
     );
 
     let providerResult: GeminiGenerateContentResult;
+    const geminiStartedAt = this.now();
     try {
       providerResult = await this.provider.generateContent({
         contents: userPrompt,
@@ -422,21 +564,31 @@ export class MedicineResearchService {
         responseJsonSchema: GEMINI_MEDICINE_RESEARCH_JSON_SCHEMA,
         temperature: MEDICINE_RESEARCH_TEMPERATURE,
         maxOutputTokens: MEDICINE_RESEARCH_MAX_OUTPUT_TOKENS,
+        timeoutMs: MEDICINE_RESEARCH_ATTEMPT_TIMEOUT_MS,
         signal: options?.signal,
+        correlationId,
       });
     } catch (error: unknown) {
+      const geminiDurationMs = Math.max(0, this.now() - geminiStartedAt);
       if (error instanceof GeminiProviderError) {
         this.log.warn(
           {
             event: 'medicine_research.lookup.provider_failed',
+            correlationId,
+            receivedAt,
             cacheKey: identity.cacheKey,
             code: error.code,
             category: error.category,
+            terminationReason: error.terminationReason,
             statusCode: error.statusCode,
             providerStatus: error.providerStatus,
             attempts: error.attempts,
             fallbackUsed: error.fallbackUsed,
+            identityDurationMs,
+            retrievalDurationMs,
+            geminiDurationMs,
             durationMs: this.now() - startedAt,
+            totalDurationMs: Math.max(0, this.now() - startedAt),
           },
           'Grounded medicine research failed at Gemini provider (not cached)',
         );
@@ -449,19 +601,48 @@ export class MedicineResearchService {
         502,
         'AI_PROVIDER_ERROR',
         'Online medicine information research failed. Please enter medicine details manually.',
-        { category: 'UNKNOWN_ERROR', retryable: true, alreadyRetried: false },
+        {
+          category: 'UNKNOWN_ERROR',
+          terminationReason: 'UNKNOWN_ERROR',
+          retryable: true,
+          alreadyRetried: false,
+        },
       );
     }
+
+    const geminiDurationMs = Math.max(0, this.now() - geminiStartedAt);
+    const geminiResponseReceivedAt =
+      providerResult.geminiResponseReceivedAt ?? new Date(this.now()).toISOString();
+    const validationStartedAt = this.now();
 
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(stripJsonCodeFences(providerResult.text));
     } catch {
+      this.log.warn(
+        {
+          event: 'medicine_research.lookup.invalid_json',
+          correlationId,
+          receivedAt,
+          cacheKey: identity.cacheKey,
+          model: providerResult.model,
+          geminiDurationMs,
+          validationDurationMs: Math.max(0, this.now() - validationStartedAt),
+          totalDurationMs: Math.max(0, this.now() - startedAt),
+          terminationReason: 'RESPONSE_VALIDATION_ERROR',
+        },
+        'Grounded medicine research returned malformed JSON',
+      );
       throw new AppError(
         502,
         'AI_INVALID_RESPONSE',
         'Medicine information research returned malformed JSON. Please try again or enter details manually.',
-        { category: 'RESPONSE_VALIDATION_ERROR', retryable: true, alreadyRetried: false },
+        {
+          category: 'RESPONSE_VALIDATION_ERROR',
+          terminationReason: 'RESPONSE_VALIDATION_ERROR',
+          retryable: true,
+          alreadyRetried: false,
+        },
       );
     }
 
@@ -475,6 +656,7 @@ export class MedicineResearchService {
         this.log.warn(
           {
             event: 'medicine_research.lookup.fields_sanitized',
+            correlationId,
             cacheKey: identity.cacheKey,
             sanitizedFields: compactParsed.sanitizedFields,
           },
@@ -492,7 +674,11 @@ export class MedicineResearchService {
         this.log.warn(
           {
             event: 'medicine_research.lookup.schema_validation_failed',
+            correlationId,
             legacyIssueCount: legacyParsed.error.issues.length,
+            validationDurationMs: Math.max(0, this.now() - validationStartedAt),
+            totalDurationMs: Math.max(0, this.now() - startedAt),
+            terminationReason: 'RESPONSE_VALIDATION_ERROR',
           },
           'Grounded medicine research failed strict Zod schema validation',
         );
@@ -500,7 +686,12 @@ export class MedicineResearchService {
           502,
           'AI_SCHEMA_VALIDATION_FAILED',
           'Medicine information research response failed strict schema validation. Please try again or enter details manually.',
-          { category: 'RESPONSE_VALIDATION_ERROR', retryable: true, alreadyRetried: false },
+          {
+            category: 'RESPONSE_VALIDATION_ERROR',
+            terminationReason: 'RESPONSE_VALIDATION_ERROR',
+            retryable: true,
+            alreadyRetried: false,
+          },
         );
       }
       rawResearch = legacyParsed.data;
@@ -555,10 +746,12 @@ export class MedicineResearchService {
         retrievalHadProviderErrors: (retrieval?.providerErrors ?? 0) > 0,
       },
     );
+    const validationDurationMs = Math.max(0, this.now() - validationStartedAt);
 
     const cacheDecision = evaluateCacheability(validated);
     let cachedAt: string | null = null;
     let expiresAt: string | null = null;
+    let cacheWriteDurationMs = 0;
 
     if (this.cacheStore && cacheDecision.cacheable && cacheDecision.status !== 'NOT_CACHED') {
       const ttlMs =
@@ -583,30 +776,48 @@ export class MedicineResearchService {
         expiresAt,
         research: validated,
       };
+      const cacheWriteStartedAt = this.now();
       try {
         await this.cacheStore.set(record);
       } catch (cacheError) {
         this.log.warn(
           {
             event: 'medicine_research.cache.write_failed',
+            correlationId,
             cacheKey: identity.cacheKey,
             message: cacheError instanceof Error ? cacheError.message : 'Unknown cache write error',
           },
           'Failed to persist medicine research cache entry (returning live result safely)',
         );
       }
+      cacheWriteDurationMs = Math.max(0, this.now() - cacheWriteStartedAt);
     }
 
     const durationMs = Math.max(0, this.now() - startedAt);
     this.log.info(
       {
         event: 'medicine_research.lookup.succeeded',
+        correlationId,
+        receivedAt,
         cacheKey: identity.cacheKey,
+        cacheHit: false,
+        singleFlightHit: Boolean(options?.singleFlightHit),
         cacheStored: Boolean(cachedAt),
         cacheStatus: cacheDecision.status,
         researchScope: validated.researchScope,
         model: providerResult.model,
+        fallbackUsed: Boolean(providerResult.fallbackUsed),
+        attempts: providerResult.attempts,
+        identityDurationMs,
+        retrievalDurationMs,
+        queueWaitMs: providerResult.queueWaitMs ?? 0,
+        geminiDurationMs,
+        geminiResponseReceivedAt,
+        validationDurationMs,
+        cacheWriteDurationMs,
         durationMs,
+        totalDurationMs: durationMs,
+        terminationReason: 'SUCCESS',
         groundedWithWebSearch: validated.groundedWithWebSearch,
         authoritativeSourceCount: validated.authoritativeSourceCount,
         unverifiedSourceCount: validated.unverifiedSourceCount,
@@ -657,9 +868,15 @@ export async function researchMedicineInfo(
       dependencies.logger)
   ) {
     const scoped = new MedicineResearchService(dependencies);
-    return scoped.researchMedicine(input, { signal: dependencies.signal });
+    return scoped.researchMedicine(input, {
+      signal: dependencies.signal,
+      correlationId: dependencies.correlationId,
+      receivedAt: dependencies.receivedAt,
+    });
   }
   return medicineResearchService.researchMedicine(input, {
     signal: dependencies?.signal,
+    correlationId: dependencies?.correlationId,
+    receivedAt: dependencies?.receivedAt,
   });
 }

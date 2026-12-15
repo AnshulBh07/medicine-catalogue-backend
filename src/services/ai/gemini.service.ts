@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   GoogleGenAI,
   type ContentListUnion,
@@ -26,15 +27,20 @@ export const DEFAULT_GEMINI_MAX_RETRY_DELAY_MS = 8_000;
 export const MAX_GEMINI_ATTEMPTS = DEFAULT_GEMINI_MAX_RETRIES + 1; // 1 initial attempt + 2 retries by default
 export const HARD_MAX_GEMINI_ATTEMPTS = 6;
 
-const retryAfterHeaderBySignal = new WeakMap<AbortSignal, string>();
+interface AttemptHttpContext {
+  retryAfterHeader?: string;
+}
+
+const attemptHttpContextStorage = new AsyncLocalStorage<AttemptHttpContext>();
 
 const createRetryAfterCapturingFetch = (): typeof fetch => {
   return async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const response = await fetch(input, init);
-    if (!response.ok && init?.signal) {
+    if (!response.ok) {
       const retryAfter = response.headers.get('retry-after');
-      if (retryAfter) {
-        retryAfterHeaderBySignal.set(init.signal, retryAfter);
+      const ctx = attemptHttpContextStorage.getStore();
+      if (retryAfter && ctx) {
+        ctx.retryAfterHeader = retryAfter;
       }
     }
     return response;
@@ -92,6 +98,7 @@ export interface GeminiGenerateContentInput {
   maxAttempts?: number;
   fallbackModel?: string | null;
   signal?: AbortSignal;
+  correlationId?: string;
 }
 
 export interface GeminiUsageSummary {
@@ -106,6 +113,8 @@ export interface GeminiGenerateContentResult {
   primaryModel?: string;
   fallbackUsed?: boolean;
   durationMs: number;
+  queueWaitMs?: number;
+  geminiResponseReceivedAt?: string;
   attempts: number;
   usageMetadata?: GeminiUsageSummary;
   groundingMetadata?: GroundingMetadata;
@@ -325,29 +334,62 @@ export class GeminiProviderService {
     config: ResolvedGeminiConfig,
     deadlineAt: number,
     signal?: AbortSignal,
-  ): Promise<void> {
+    correlationId?: string,
+  ): Promise<number> {
     if (this.activeRequests < config.maxConcurrent) {
       this.activeRequests += 1;
-      return;
+      return 0;
     }
 
+    const queueStartedAt = this.now();
     const maxQueueSize = config.maxConcurrent * 2;
-    const remainingBudgetMs = Math.max(0, deadlineAt - this.now());
+    const remainingBudgetMs = Math.max(0, deadlineAt - queueStartedAt);
     const maxWaitMs = Math.min(config.concurrencyWaitMs, remainingBudgetMs);
 
-    if (
-      maxWaitMs <= 0 ||
-      this.concurrencyQueue.length >= maxQueueSize ||
-      this.shuttingDown ||
-      signal?.aborted
-    ) {
+    if (signal?.aborted) {
+      throw new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
+        statusCode: 504,
+        category: 'REQUEST_TIMEOUT',
+        terminationReason: 'CLIENT_CANCELLED',
+        retryable: false,
+        fallbackEligible: false,
+      });
+    }
+
+    if (this.shuttingDown) {
+      throw new GeminiProviderError('AI_DISABLED', 'Gemini AI provider is shutting down', {
+        statusCode: 503,
+        category: 'INVALID_REQUEST',
+        terminationReason: 'AI_DISABLED',
+        retryable: false,
+        configError: true,
+      });
+    }
+
+    if (remainingBudgetMs <= 0) {
+      throw new GeminiProviderError(
+        'AI_TIMEOUT',
+        'Gemini AI request exceeded its overall deadline while waiting for a slot. Please try again.',
+        {
+          statusCode: 504,
+          category: 'REQUEST_TIMEOUT',
+          terminationReason: 'DEADLINE_EXCEEDED',
+          retryable: false,
+          fallbackEligible: false,
+        },
+      );
+    }
+
+    if (maxWaitMs <= 0 || this.concurrencyQueue.length >= maxQueueSize) {
       this.log.warn(
         {
           event: 'gemini.request.rejected_concurrency',
+          correlationId,
           model: config.model,
           activeRequests: this.activeRequests,
           queuedRequests: this.concurrencyQueue.length,
           maxConcurrent: config.maxConcurrent,
+          terminationReason: 'CONCURRENCY_REJECTED',
         },
         'Gemini AI request rejected because concurrency limit was reached',
       );
@@ -357,6 +399,7 @@ export class GeminiProviderService {
         {
           statusCode: 429,
           category: 'RATE_LIMITED',
+          terminationReason: 'CONCURRENCY_REJECTED',
           retryable: true,
           fallbackEligible: false,
         },
@@ -401,6 +444,7 @@ export class GeminiProviderService {
           new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
             statusCode: 504,
             category: 'REQUEST_TIMEOUT',
+            terminationReason: 'CLIENT_CANCELLED',
             retryable: false,
             fallbackEligible: false,
           }),
@@ -415,11 +459,13 @@ export class GeminiProviderService {
         this.log.warn(
           {
             event: 'gemini.request.rejected_concurrency',
+            correlationId,
             model: config.model,
             activeRequests: this.activeRequests,
             queuedRequests: this.concurrencyQueue.length,
             maxConcurrent: config.maxConcurrent,
             waitedMs: maxWaitMs,
+            terminationReason: 'QUEUE_TIMEOUT',
           },
           'Gemini AI request timed out waiting for concurrency slot',
         );
@@ -430,6 +476,7 @@ export class GeminiProviderService {
             {
               statusCode: 429,
               category: 'RATE_LIMITED',
+              terminationReason: 'QUEUE_TIMEOUT',
               retryable: true,
               fallbackEligible: false,
             },
@@ -440,6 +487,8 @@ export class GeminiProviderService {
 
       this.concurrencyQueue.push(waiter);
     });
+
+    return Math.max(0, this.now() - queueStartedAt);
   }
 
   private releaseConcurrencySlot(): void {
@@ -513,17 +562,24 @@ export class GeminiProviderService {
       );
     }
 
-    const effectivePerAttemptTimeoutMs =
-      input.timeoutMs !== undefined && input.timeoutMs > 0
-        ? Math.min(input.timeoutMs, config.timeoutMs)
-        : config.timeoutMs;
-
     const effectiveDeadlineMs =
       input.deadlineMs !== undefined && input.deadlineMs > 0
-        ? Math.min(input.deadlineMs, Math.max(config.requestDeadlineMs, effectivePerAttemptTimeoutMs))
-        : input.timeoutMs !== undefined && input.timeoutMs > 0
-          ? Math.min(input.timeoutMs, config.requestDeadlineMs)
-          : config.requestDeadlineMs;
+        ? Math.min(input.deadlineMs, Math.max(config.requestDeadlineMs, config.timeoutMs))
+        : config.requestDeadlineMs;
+
+    // Allow caller-specified per-attempt timeout (e.g. Medicine Research needing up to 25s
+    // within a 30s overall deadline) while remaining strictly bounded by effectiveDeadlineMs.
+    const effectivePerAttemptTimeoutMs =
+      input.timeoutMs !== undefined && input.timeoutMs > 0
+        ? Math.min(input.timeoutMs, effectiveDeadlineMs)
+        : Math.min(config.timeoutMs, effectiveDeadlineMs);
+
+    // Prevent launching doomed retry/fallback attempts with too little remaining budget,
+    // which would otherwise time out and mask real upstream 503/429 errors as 504 AI_TIMEOUT.
+    const minAttemptBudgetMs =
+      effectiveDeadlineMs >= 10_000
+        ? Math.min(4_000, Math.floor(effectiveDeadlineMs * 0.2))
+        : Math.min(100, Math.max(10, Math.floor(effectiveDeadlineMs * 0.1)));
 
     const configuredPrimaryAttempts = Math.min(
       HARD_MAX_GEMINI_ATTEMPTS,
@@ -543,10 +599,16 @@ export class GeminiProviderService {
     const startedAt = this.now();
     const deadlineAt = startedAt + effectiveDeadlineMs;
 
+    let queueWaitMs = 0;
     if (this.activeRequests < config.maxConcurrent) {
       this.activeRequests += 1;
     } else {
-      await this.acquireConcurrencySlot(config, deadlineAt, input.signal);
+      queueWaitMs = await this.acquireConcurrencySlot(
+        config,
+        deadlineAt,
+        input.signal,
+        input.correlationId,
+      );
     }
 
     let totalAttempts = 0;
@@ -560,6 +622,7 @@ export class GeminiProviderService {
           throw new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
             statusCode: 504,
             category: 'REQUEST_TIMEOUT',
+            terminationReason: 'CLIENT_CANCELLED',
             retryable: false,
             attempts: totalAttempts,
           });
@@ -573,6 +636,7 @@ export class GeminiProviderService {
             {
               statusCode: 504,
               category: 'REQUEST_TIMEOUT',
+              terminationReason: 'DEADLINE_EXCEEDED',
               retryable: false,
               attempts: totalAttempts,
             },
@@ -583,7 +647,24 @@ export class GeminiProviderService {
           1,
           Math.min(effectivePerAttemptTimeoutMs, remainingDeadlineMs),
         );
+        const deadlineConstrained = remainingDeadlineMs <= effectivePerAttemptTimeoutMs;
         totalAttempts += 1;
+        const attemptStartedAt = this.now();
+
+        this.log.info(
+          {
+            event: 'gemini.attempt.started',
+            correlationId: input.correlationId,
+            model: config.model,
+            attempt,
+            maxAttempts: effectiveMaxAttempts,
+            isFallback: false,
+            attemptTimeoutMs,
+            remainingDeadlineMs,
+            queueWaitMs: attempt === 1 ? queueWaitMs : undefined,
+          },
+          'Starting Gemini AI request attempt',
+        );
 
         try {
           const response = await this.executeSingleAttempt(
@@ -592,6 +673,7 @@ export class GeminiProviderService {
             input,
             attemptTimeoutMs,
           );
+          const attemptDurationMs = Math.max(0, this.now() - attemptStartedAt);
 
           return this.buildSuccessResult({
             response,
@@ -599,35 +681,69 @@ export class GeminiProviderService {
             primaryModel: config.model,
             fallbackUsed: false,
             startedAt,
+            attemptDurationMs,
+            queueWaitMs,
             attempts: totalAttempts,
+            correlationId: input.correlationId,
           });
         } catch (error: unknown) {
-          const classified = classifyAndSanitizeGeminiError(error, { nowMs: this.now() });
+          const attemptDurationMs = Math.max(0, this.now() - attemptStartedAt);
+          let classified = classifyAndSanitizeGeminiError(error, { nowMs: this.now() });
+          if (
+            classified.code === 'AI_TIMEOUT' &&
+            classified.terminationReason === 'ATTEMPT_TIMEOUT' &&
+            (deadlineConstrained || deadlineAt - this.now() <= 0)
+          ) {
+            classified = classified.withExecutionMeta({
+              attempts: totalAttempts,
+              terminationReason: 'DEADLINE_EXCEEDED',
+            });
+          }
           lastPrimaryError = classified;
 
           const delayMs = classified.retryable
             ? this.computeRetryDelayMs(attempt, config, classified.retryAfterMs)
             : 0;
           const remainingAfterDelay = deadlineAt - (this.now() + delayMs);
+          const hasRetryAttemptsLeft = attempt < effectiveMaxAttempts;
+          const hasRetryBudget = remainingAfterDelay >= minAttemptBudgetMs;
           const willRetry =
             classified.retryable &&
-            attempt < effectiveMaxAttempts &&
+            hasRetryAttemptsLeft &&
             !this.shuttingDown &&
             !input.signal?.aborted &&
-            remainingAfterDelay > 0;
+            hasRetryBudget;
+
+          const retrySkipReason = !classified.retryable
+            ? 'NON_RETRYABLE'
+            : !hasRetryAttemptsLeft
+              ? 'MAX_ATTEMPTS_REACHED'
+              : this.shuttingDown
+                ? 'SHUTTING_DOWN'
+                : input.signal?.aborted
+                  ? 'CLIENT_CANCELLED'
+                  : !hasRetryBudget
+                    ? 'INSUFFICIENT_DEADLINE_BUDGET'
+                    : undefined;
 
           this.log.warn(
             {
               event: 'gemini.request.failed',
+              correlationId: input.correlationId,
               model: config.model,
               code: classified.code,
               category: classified.category,
+              terminationReason: classified.terminationReason,
               providerStatus: classified.providerStatus,
               retryAfterMs: classified.retryAfterMs,
               retryDelayMs: willRetry ? delayMs : undefined,
+              retrySkipReason: willRetry ? undefined : retrySkipReason,
               attempt,
               maxAttempts: effectiveMaxAttempts,
               willRetry,
+              attemptDurationMs,
+              remainingDeadlineMs: Math.max(0, deadlineAt - this.now()),
+              queueWaitMs,
               durationMs: this.now() - startedAt,
             },
             'Gemini AI provider request failed',
@@ -646,6 +762,7 @@ export class GeminiProviderService {
               {
                 statusCode: 503,
                 category: 'INVALID_REQUEST',
+                terminationReason: 'AI_DISABLED',
                 retryable: false,
                 attempts: totalAttempts,
               },
@@ -656,6 +773,7 @@ export class GeminiProviderService {
             throw new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
               statusCode: 504,
               category: 'REQUEST_TIMEOUT',
+              terminationReason: 'CLIENT_CANCELLED',
               retryable: false,
               attempts: totalAttempts,
             });
@@ -664,7 +782,6 @@ export class GeminiProviderService {
       }
 
       // Attempt configured fallback model ONLY when primary failed with an eligible transient availability error
-      const minFallbackBudgetMs = Math.min(250, Math.max(10, Math.floor(effectiveDeadlineMs * 0.1)));
       const remainingForFallbackMs = deadlineAt - this.now();
       const shouldFallback = Boolean(
         lastPrimaryError &&
@@ -672,7 +789,7 @@ export class GeminiProviderService {
           resolvedFallbackModel &&
           !this.shuttingDown &&
           !input.signal?.aborted &&
-          remainingForFallbackMs >= minFallbackBudgetMs,
+          remainingForFallbackMs >= minAttemptBudgetMs,
       );
 
       if (shouldFallback && resolvedFallbackModel && lastPrimaryError) {
@@ -680,16 +797,20 @@ export class GeminiProviderService {
           1,
           Math.min(effectivePerAttemptTimeoutMs, remainingForFallbackMs),
         );
+        const fallbackDeadlineConstrained = remainingForFallbackMs <= effectivePerAttemptTimeoutMs;
         totalAttempts += 1;
+        const fallbackStartedAt = this.now();
 
         this.log.warn(
           {
             event: 'gemini.request.fallback_triggered',
+            correlationId: input.correlationId,
             primaryModel: config.model,
             fallbackModel: resolvedFallbackModel,
             reasonCategory: lastPrimaryError.category,
             reasonCode: lastPrimaryError.code,
             providerStatus: lastPrimaryError.providerStatus,
+            fallbackTimeoutMs,
             remainingMs: remainingForFallbackMs,
           },
           'Falling back to configured secondary Gemini model after temporary availability failure',
@@ -702,6 +823,7 @@ export class GeminiProviderService {
             input,
             fallbackTimeoutMs,
           );
+          const attemptDurationMs = Math.max(0, this.now() - fallbackStartedAt);
 
           return this.buildSuccessResult({
             response: fallbackResponse,
@@ -709,21 +831,40 @@ export class GeminiProviderService {
             primaryModel: config.model,
             fallbackUsed: true,
             startedAt,
+            attemptDurationMs,
+            queueWaitMs,
             attempts: totalAttempts,
+            correlationId: input.correlationId,
           });
         } catch (fallbackError: unknown) {
-          const classifiedFallback = classifyAndSanitizeGeminiError(fallbackError, {
+          const attemptDurationMs = Math.max(0, this.now() - fallbackStartedAt);
+          let classifiedFallback = classifyAndSanitizeGeminiError(fallbackError, {
             nowMs: this.now(),
           });
+          if (
+            classifiedFallback.code === 'AI_TIMEOUT' &&
+            classifiedFallback.terminationReason === 'ATTEMPT_TIMEOUT' &&
+            (fallbackDeadlineConstrained || deadlineAt - this.now() <= 0)
+          ) {
+            classifiedFallback = classifiedFallback.withExecutionMeta({
+              attempts: totalAttempts,
+              fallbackUsed: true,
+              terminationReason: 'DEADLINE_EXCEEDED',
+            });
+          }
           this.log.warn(
             {
               event: 'gemini.request.fallback_failed',
+              correlationId: input.correlationId,
               primaryModel: config.model,
               fallbackModel: resolvedFallbackModel,
               code: classifiedFallback.code,
               category: classifiedFallback.category,
+              terminationReason: classifiedFallback.terminationReason,
               providerStatus: classifiedFallback.providerStatus,
               attempts: totalAttempts,
+              attemptDurationMs,
+              queueWaitMs,
               durationMs: this.now() - startedAt,
             },
             'Fallback Gemini model request failed',
@@ -763,8 +904,13 @@ export class GeminiProviderService {
     primaryModel: string;
     fallbackUsed: boolean;
     startedAt: number;
+    attemptDurationMs: number;
+    queueWaitMs: number;
     attempts: number;
+    correlationId?: string;
   }): GeminiGenerateContentResult {
+    const receivedAtMs = this.now();
+    const geminiResponseReceivedAt = new Date(receivedAtMs).toISOString();
     const text = typeof params.response.text === 'string' ? params.response.text.trim() : '';
     if (!text) {
       throw new GeminiProviderError(
@@ -773,6 +919,7 @@ export class GeminiProviderService {
         {
           statusCode: 502,
           category: 'RESPONSE_VALIDATION_ERROR',
+          terminationReason: 'RESPONSE_VALIDATION_ERROR',
           retryable: false,
           fallbackEligible: false,
           attempts: params.attempts,
@@ -781,7 +928,7 @@ export class GeminiProviderService {
       );
     }
 
-    const durationMs = Math.max(0, this.now() - params.startedAt);
+    const durationMs = Math.max(0, receivedAtMs - params.startedAt);
     const usageMetadata = params.response.usageMetadata
       ? {
           promptTokenCount: params.response.usageMetadata.promptTokenCount,
@@ -797,10 +944,15 @@ export class GeminiProviderService {
         event: params.fallbackUsed
           ? 'gemini.request.fallback_succeeded'
           : 'gemini.request.succeeded',
+        correlationId: params.correlationId,
         model: params.model,
         ...(params.fallbackUsed ? { primaryModel: params.primaryModel, fallbackUsed: true } : {}),
         attempt: params.attempts,
+        attemptDurationMs: params.attemptDurationMs,
+        queueWaitMs: params.queueWaitMs,
         durationMs,
+        geminiResponseReceivedAt,
+        terminationReason: 'SUCCESS',
         promptTokenCount: usageMetadata?.promptTokenCount,
         candidatesTokenCount: usageMetadata?.candidatesTokenCount,
         totalTokenCount: usageMetadata?.totalTokenCount,
@@ -818,6 +970,8 @@ export class GeminiProviderService {
         ? { primaryModel: params.primaryModel, fallbackUsed: true }
         : {}),
       durationMs,
+      queueWaitMs: params.queueWaitMs,
+      geminiResponseReceivedAt,
       attempts: params.attempts,
       usageMetadata,
       ...(groundingMetadata ? { groundingMetadata } : {}),
@@ -836,10 +990,20 @@ export class GeminiProviderService {
     let timedOut = false;
     let clientAborted = false;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let rejectOnExternalAbort: ((err: GeminiProviderError) => void) | undefined;
 
     const onExternalAbort = () => {
       clientAborted = true;
       controller.abort();
+      rejectOnExternalAbort?.(
+        new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
+          statusCode: 504,
+          category: 'REQUEST_TIMEOUT',
+          terminationReason: 'CLIENT_CANCELLED',
+          retryable: false,
+          fallbackEligible: false,
+        }),
+      );
     };
     if (input.signal) {
       if (input.signal.aborted) {
@@ -850,11 +1014,13 @@ export class GeminiProviderService {
     }
 
     const timeoutPromise = new Promise<never>((_, reject) => {
+      rejectOnExternalAbort = reject;
       if (clientAborted) {
         reject(
           new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
             statusCode: 504,
             category: 'REQUEST_TIMEOUT',
+            terminationReason: 'CLIENT_CANCELLED',
             retryable: false,
             fallbackEligible: false,
           }),
@@ -868,6 +1034,7 @@ export class GeminiProviderService {
           new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request timed out. Please try again.', {
             statusCode: 504,
             category: 'REQUEST_TIMEOUT',
+            terminationReason: 'ATTEMPT_TIMEOUT',
             retryable: false,
             fallbackEligible: false,
           }),
@@ -899,11 +1066,14 @@ export class GeminiProviderService {
       requestConfig.maxOutputTokens = input.maxOutputTokens;
     }
 
-    const requestPromise = client.models.generateContent({
-      model,
-      contents: input.contents,
-      config: requestConfig,
-    });
+    const httpContext: AttemptHttpContext = {};
+    const requestPromise = attemptHttpContextStorage.run(httpContext, () =>
+      client.models.generateContent({
+        model,
+        contents: input.contents,
+        config: requestConfig,
+      }),
+    );
 
     // Prevent unhandled rejection if timeout settles before the underlying promise rejects
     requestPromise.catch(() => {});
@@ -911,14 +1081,14 @@ export class GeminiProviderService {
     try {
       return await Promise.race([requestPromise, timeoutPromise]);
     } catch (error: unknown) {
-      const retryAfterHeader = retryAfterHeaderBySignal.get(controller.signal);
       throw classifyAndSanitizeGeminiError(error, {
         timedOut,
         cancelled: clientAborted,
-        retryAfterHeader,
+        retryAfterHeader: httpContext.retryAfterHeader,
         nowMs: this.now(),
       });
     } finally {
+      rejectOnExternalAbort = undefined;
       if (timeoutHandle !== undefined) {
         clearTimeout(timeoutHandle);
       }

@@ -1268,7 +1268,10 @@ export class RegulatoryRetrievalService {
               );
             });
 
+            // Keep at most the top 2 ranked compatible labels for a single-combination query
+            // to avoid stuffing 3 redundant generic SPLs (~31 KB / 8,500+ tokens) into Gemini.
             for (const doc of compatibleDocs) {
+              if (documents.length >= 2) break;
               if (!seenUrls.has(doc.url)) {
                 seenUrls.add(doc.url);
                 doc.id = `reg-${documents.length + 1}`;

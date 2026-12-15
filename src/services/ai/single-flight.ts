@@ -33,6 +33,7 @@ export class SingleFlightCoordinator<T> {
       return Promise.reject(
         new AppError(504, 'AI_TIMEOUT', 'Request was cancelled by client.', {
           category: 'REQUEST_TIMEOUT',
+          terminationReason: 'CLIENT_CANCELLED',
           retryable: false,
           alreadyRetried: false,
         }),
@@ -40,7 +41,7 @@ export class SingleFlightCoordinator<T> {
     }
 
     let entry = this.inFlight.get(key);
-    if (entry) {
+    if (entry && !entry.controller.signal.aborted) {
       options?.onCoalesced?.();
     } else {
       const controller = new AbortController();
@@ -77,8 +78,15 @@ export class SingleFlightCoordinator<T> {
       const detach = () => {
         callerSignal.removeEventListener('abort', onCallerAbort);
         entry!.waiters = Math.max(0, entry!.waiters - 1);
-        if (entry!.waiters === 0 && !entry!.controller.signal.aborted) {
-          entry!.controller.abort();
+        if (entry!.waiters === 0) {
+          // Immediately evict from inFlight so subsequent callers / retries start a fresh execution
+          // rather than coalescing onto an already-aborted entry while it unwinds.
+          if (this.inFlight.get(key) === entry) {
+            this.inFlight.delete(key);
+          }
+          if (!entry!.controller.signal.aborted) {
+            entry!.controller.abort();
+          }
         }
       };
 
@@ -89,6 +97,7 @@ export class SingleFlightCoordinator<T> {
         reject(
           new AppError(504, 'AI_TIMEOUT', 'Request was cancelled by client.', {
             category: 'REQUEST_TIMEOUT',
+            terminationReason: 'CLIENT_CANCELLED',
             retryable: false,
             alreadyRetried: false,
           }),
