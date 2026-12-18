@@ -101,6 +101,8 @@ model Medicine {
   form                 MedicineForm
   packQuantity         Decimal          @db.Decimal(10, 2)
   packUnit             MedicinePackUnit
+  stripsPerPack        Int?
+  unitsPerStrip        Int?
   shortDescription     String?          @db.Text
   imageUrl             String?          @db.Text
   uses                 String?          @db.Text

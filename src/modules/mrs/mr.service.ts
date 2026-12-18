@@ -1,5 +1,6 @@
 import { Prisma, type MR, type Medicine, type Manufacturer } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
+import { calculateTotalUnits } from '../../common/packaging.utils.js';
 import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
@@ -432,29 +433,37 @@ export const getMrMedicines = async (
   ]);
   if (!mr || (!includeInactive && !mr.active)) throw mrNotFound();
 
-  const publicMedicines: PublicMedicine[] = medicines.map((m) => ({
-    id: m.id,
-    name: m.name,
-    composition: m.composition,
-    form: m.form,
-    packQuantity: Number(m.packQuantity),
-    packUnit: m.packUnit,
-    shortDescription: m.shortDescription,
-    imageUrl: m.imageUrl,
-    uses: m.uses,
-    recommendedAgeGroup: m.recommendedAgeGroup,
-    directions: m.directions,
-    warnings: m.warnings,
-    storageInstructions: m.storageInstructions,
-    barcode: m.barcode,
-    prescriptionRequired: m.prescriptionRequired,
-    manufacturer: m.manufacturer,
-    mr: m.mr,
-    active: m.active,
-    mrp: m.batches[0]?.commercialDetails ? Number(m.batches[0].commercialDetails.mrp) : null,
-    createdAt: m.createdAt,
-    updatedAt: m.updatedAt,
-  }));
+  const publicMedicines: PublicMedicine[] = medicines.map((m) => {
+    const stripsPerPack = m.stripsPerPack ?? null;
+    const unitsPerStrip = m.unitsPerStrip ?? null;
+    const totalUnits = calculateTotalUnits(stripsPerPack, unitsPerStrip);
+    return {
+      id: m.id,
+      name: m.name,
+      composition: m.composition,
+      form: m.form,
+      packQuantity: totalUnits ?? Number(m.packQuantity),
+      packUnit: m.packUnit,
+      stripsPerPack,
+      unitsPerStrip,
+      totalUnits,
+      shortDescription: m.shortDescription,
+      imageUrl: m.imageUrl,
+      uses: m.uses,
+      recommendedAgeGroup: m.recommendedAgeGroup,
+      directions: m.directions,
+      warnings: m.warnings,
+      storageInstructions: m.storageInstructions,
+      barcode: m.barcode,
+      prescriptionRequired: m.prescriptionRequired,
+      manufacturer: m.manufacturer,
+      mr: m.mr,
+      active: m.active,
+      mrp: m.batches[0]?.commercialDetails ? Number(m.batches[0].commercialDetails.mrp) : null,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+    };
+  });
 
   return {
     medicines: publicMedicines,
@@ -539,29 +548,37 @@ export const assignMrMedicines = async (
     });
   });
 
-  const publicMedicines: PublicMedicine[] = updatedMedicines.map((m) => ({
-    id: m.id,
-    name: m.name,
-    composition: m.composition,
-    form: m.form,
-    packQuantity: Number(m.packQuantity),
-    packUnit: m.packUnit,
-    shortDescription: m.shortDescription,
-    imageUrl: m.imageUrl,
-    uses: m.uses,
-    recommendedAgeGroup: m.recommendedAgeGroup,
-    directions: m.directions,
-    warnings: m.warnings,
-    storageInstructions: m.storageInstructions,
-    barcode: m.barcode,
-    prescriptionRequired: m.prescriptionRequired,
-    manufacturer: m.manufacturer,
-    mr: m.mr,
-    active: m.active,
-    mrp: m.batches[0]?.commercialDetails ? Number(m.batches[0].commercialDetails.mrp) : null,
-    createdAt: m.createdAt,
-    updatedAt: m.updatedAt,
-  }));
+  const publicMedicines: PublicMedicine[] = updatedMedicines.map((m) => {
+    const stripsPerPack = m.stripsPerPack ?? null;
+    const unitsPerStrip = m.unitsPerStrip ?? null;
+    const totalUnits = calculateTotalUnits(stripsPerPack, unitsPerStrip);
+    return {
+      id: m.id,
+      name: m.name,
+      composition: m.composition,
+      form: m.form,
+      packQuantity: totalUnits ?? Number(m.packQuantity),
+      packUnit: m.packUnit,
+      stripsPerPack,
+      unitsPerStrip,
+      totalUnits,
+      shortDescription: m.shortDescription,
+      imageUrl: m.imageUrl,
+      uses: m.uses,
+      recommendedAgeGroup: m.recommendedAgeGroup,
+      directions: m.directions,
+      warnings: m.warnings,
+      storageInstructions: m.storageInstructions,
+      barcode: m.barcode,
+      prescriptionRequired: m.prescriptionRequired,
+      manufacturer: m.manufacturer,
+      mr: m.mr,
+      active: m.active,
+      mrp: m.batches[0]?.commercialDetails ? Number(m.batches[0].commercialDetails.mrp) : null,
+      createdAt: m.createdAt,
+      updatedAt: m.updatedAt,
+    };
+  });
 
   return {
     medicines: publicMedicines,

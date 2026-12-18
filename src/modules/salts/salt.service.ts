@@ -1,9 +1,13 @@
 import { Prisma, type Salt } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
+import { normalizeSaltKey, normalizeSaltName } from '../../common/salt.utils.js';
 import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { formatCompositionDisplayText } from '../compositions/composition.utils.js';
-import { bulkUpdateCompositionDisplayTexts } from '../compositions/composition-resolution.service.js';
+import {
+  acquireAdvisoryXactLocks,
+  bulkUpdateCompositionDisplayTexts,
+} from '../compositions/composition-resolution.service.js';
 import type { CreateSaltInput, ListSaltsInput, UpdateSaltInput } from './salt.schemas.js';
 
 export type PublicSalt = Pick<Salt, 'id' | 'name' | 'description' | 'active' | 'createdAt' | 'updatedAt'> & {
@@ -51,6 +55,7 @@ export const listSalts = async (
   const salts = await db.salt.findMany({
     where,
     orderBy: { name: 'asc' },
+    ...(input.limit !== undefined ? { take: input.limit } : {}),
     include: {
       compositionSalts: {
         select: {
@@ -246,34 +251,45 @@ export const createSalt = async (
   input: CreateSaltInput,
   db = prisma,
 ): Promise<PublicSalt> => {
-  const normalizedName = input.name.trim().replace(/\s+/g, ' ');
-  await ensureUniqueName(normalizedName, db);
+  const normalizedName = normalizeSaltName(input.name);
+  const lockKey = `salt:${normalizeSaltKey(normalizedName)}`;
 
-  try {
-    const created = await db.salt.create({
-      data: {
-        name: normalizedName,
-        description: input.description ?? null,
-        active: true,
-      },
-    });
+  const runCreate = async (tx: Prisma.TransactionClient | typeof prisma): Promise<PublicSalt> => {
+    await acquireAdvisoryXactLocks(tx as Prisma.TransactionClient, [lockKey]);
+    await ensureUniqueName(normalizedName, tx);
 
-    return {
-      id: created.id,
-      name: created.name,
-      description: created.description,
-      active: created.active,
-      compositionsCount: 0,
-      medicinesCount: 0,
-      createdAt: created.createdAt,
-      updatedAt: created.updatedAt,
-    };
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      throw duplicateSaltError();
+    try {
+      const created = await tx.salt.create({
+        data: {
+          name: normalizedName,
+          description: input.description ?? null,
+          active: true,
+        },
+      });
+
+      return {
+        id: created.id,
+        name: created.name,
+        description: created.description,
+        active: created.active,
+        compositionsCount: 0,
+        medicinesCount: 0,
+        createdAt: created.createdAt,
+        updatedAt: created.updatedAt,
+      };
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw duplicateSaltError();
+      }
+      throw error;
     }
-    throw error;
+  };
+
+  if (typeof (db as unknown as { $transaction?: unknown }).$transaction === 'function') {
+    return (db as unknown as typeof prisma).$transaction((tx) => runCreate(tx));
   }
+
+  return runCreate(db);
 };
 
 export const updateSalt = async (
@@ -289,18 +305,26 @@ export const updateSalt = async (
 
     let normalizedName: string | undefined;
     if (input.name !== undefined) {
-      normalizedName = input.name.trim().replace(/\s+/g, ' ');
+      normalizedName = normalizeSaltName(input.name);
+      await acquireAdvisoryXactLocks(tx, [`salt:${normalizeSaltKey(normalizedName)}`]);
       await ensureUniqueName(normalizedName, tx, id);
     }
 
-    await tx.salt.update({
-      where: { id },
-      data: {
-        ...(normalizedName !== undefined ? { name: normalizedName } : {}),
-        ...(input.description !== undefined ? { description: input.description } : {}),
-        ...(input.active !== undefined ? { active: input.active } : {}),
-      },
-    });
+    try {
+      await tx.salt.update({
+        where: { id },
+        data: {
+          ...(normalizedName !== undefined ? { name: normalizedName } : {}),
+          ...(input.description !== undefined ? { description: input.description } : {}),
+          ...(input.active !== undefined ? { active: input.active } : {}),
+        },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw duplicateSaltError();
+      }
+      throw error;
+    }
 
     // If salt name changed, propagate the updated formula to all dependent compositions
     if (normalizedName !== undefined && normalizedName !== existing.name) {

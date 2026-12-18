@@ -78,6 +78,19 @@ export const strictPackQuantity = () =>
       }),
   );
 
+export const optionalNullablePositiveInt = (label: string, max = 10_000) =>
+  z.preprocess(
+    (val) => (val === null || val === undefined ? val : parseStrictNumber(val)),
+    z
+      .number({ error: `${label} must be a positive whole number` })
+      .finite(`${label} must be a positive whole number`)
+      .int(`${label} must be a whole number`)
+      .min(1, `${label} must be at least 1`)
+      .max(max, `${label} cannot exceed ${max}`)
+      .nullable()
+      .optional(),
+  );
+
 export const strictStrengthAmount = () =>
   z.preprocess(
     parseStrictNumber,

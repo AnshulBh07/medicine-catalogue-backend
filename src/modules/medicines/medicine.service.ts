@@ -1,6 +1,7 @@
 import { Prisma, type Batch, type CommercialDetails, type Composition, type Manufacturer, type Medicine, type MR, type User } from '@prisma/client/index';
 import { calculateCommercialMetrics } from '../../common/commercial.utils.js';
 import { AppError } from '../../common/errors/app-error.js';
+import { calculateTotalUnits, isStripBasedForm } from '../../common/packaging.utils.js';
 import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { r2StorageService } from '../../services/storage/r2.service.js';
@@ -54,6 +55,9 @@ export type PublicMedicine = {
   form: Medicine['form'];
   packQuantity: number;
   packUnit: Medicine['packUnit'];
+  stripsPerPack: number | null;
+  unitsPerStrip: number | null;
+  totalUnits: number | null;
   shortDescription: string | null;
   imageUrl: string | null;
   uses: string | null;
@@ -125,6 +129,15 @@ export interface MedicineStore extends ReferenceStore {
         form?: Medicine['form'];
         manufacturerId?: string;
         mrId?: string;
+        composition?: {
+          compositionSaltLinks?: {
+            some?: {
+              compositionSalt?: {
+                saltId?: string;
+              };
+            };
+          };
+        };
         batches?: {
           some?: {
             commercialDetails?: {
@@ -156,6 +169,8 @@ export interface MedicineStore extends ReferenceStore {
         form: Medicine['form'];
         packQuantity: number;
         packUnit: Medicine['packUnit'];
+        stripsPerPack: number | null;
+        unitsPerStrip: number | null;
         shortDescription: string | null;
         imageUrl: string | null;
         uses: string | null;
@@ -179,6 +194,8 @@ export interface MedicineStore extends ReferenceStore {
         form: Medicine['form'];
         packQuantity: number;
         packUnit: Medicine['packUnit'];
+        stripsPerPack: number | null;
+        unitsPerStrip: number | null;
         shortDescription: string | null;
         imageUrl: string | null;
         uses: string | null;
@@ -224,14 +241,20 @@ export const selectActiveCommercialBatch = (
 const toPublicMedicine = (medicine: MedicineRecord): PublicMedicine => {
   const activeBatch = selectActiveCommercialBatch(medicine.batches);
   const commDetails = activeBatch?.commercialDetails || null;
+  const stripsPerPack = medicine.stripsPerPack ?? null;
+  const unitsPerStrip = medicine.unitsPerStrip ?? null;
+  const totalUnits = calculateTotalUnits(stripsPerPack, unitsPerStrip);
 
   return {
     id: medicine.id,
     name: medicine.name,
     composition: medicine.composition,
     form: medicine.form,
-    packQuantity: Number(medicine.packQuantity),
+    packQuantity: totalUnits ?? Number(medicine.packQuantity),
     packUnit: medicine.packUnit,
+    stripsPerPack,
+    unitsPerStrip,
+    totalUnits,
     shortDescription: medicine.shortDescription,
     imageUrl: medicine.imageUrl,
     uses: medicine.uses,
@@ -327,6 +350,19 @@ export const listMedicines = async (
       ...(input.form ? { form: input.form } : {}),
       ...(input.manufacturerId ? { manufacturerId: input.manufacturerId } : {}),
       ...(input.mrId ? { mrId: input.mrId } : {}),
+      ...(input.saltId
+        ? {
+            composition: {
+              compositionSaltLinks: {
+                some: {
+                  compositionSalt: {
+                    saltId: input.saltId,
+                  },
+                },
+              },
+            },
+          }
+        : {}),
     },
     include: medicineInclude,
     orderBy: getOrderBy(sortBy, sortOrder),
@@ -614,6 +650,26 @@ export const createMedicine = async (
       throw referenceNotFound('composition');
     }
 
+    const hasStripPackaging =
+      isStripBasedForm(input.form) &&
+      input.stripsPerPack !== undefined &&
+      input.stripsPerPack !== null &&
+      input.unitsPerStrip !== undefined &&
+      input.unitsPerStrip !== null;
+
+    const resolvedStripsPerPack = hasStripPackaging ? input.stripsPerPack! : null;
+    const resolvedUnitsPerStrip = hasStripPackaging ? input.unitsPerStrip! : null;
+    const derivedTotalUnits = calculateTotalUnits(resolvedStripsPerPack, resolvedUnitsPerStrip);
+    const resolvedPackQuantity = derivedTotalUnits ?? input.packQuantity;
+
+    if (resolvedPackQuantity === undefined || resolvedPackQuantity === null) {
+      throw new AppError(
+        400,
+        'PACK_QUANTITY_REQUIRED',
+        'Pack quantity is required when strip packaging is not provided',
+      );
+    }
+
     let createdMedicine: Medicine;
     try {
       createdMedicine = await tx.medicine.create({
@@ -621,8 +677,10 @@ export const createMedicine = async (
           name: input.name,
           compositionId: resolvedComposition.id,
           form: input.form,
-          packQuantity: input.packQuantity,
+          packQuantity: resolvedPackQuantity,
           packUnit: input.packUnit,
+          stripsPerPack: resolvedStripsPerPack,
+          unitsPerStrip: resolvedUnitsPerStrip,
           shortDescription: input.shortDescription ?? null,
           imageUrl: input.imageUrl ?? null,
           uses: input.uses ?? null,
@@ -679,8 +737,11 @@ export const createMedicine = async (
       name: createdMedicine.name,
       composition: resolvedComposition,
       form: createdMedicine.form,
-      packQuantity: Number(createdMedicine.packQuantity),
+      packQuantity: derivedTotalUnits ?? Number(createdMedicine.packQuantity),
       packUnit: createdMedicine.packUnit,
+      stripsPerPack: createdMedicine.stripsPerPack ?? null,
+      unitsPerStrip: createdMedicine.unitsPerStrip ?? null,
+      totalUnits: calculateTotalUnits(createdMedicine.stripsPerPack, createdMedicine.unitsPerStrip),
       shortDescription: createdMedicine.shortDescription,
       imageUrl: createdMedicine.imageUrl,
       uses: createdMedicine.uses,
@@ -732,7 +793,14 @@ export const updateMedicine = async (
   const runUpdate = async (tx: Prisma.TransactionClient): Promise<PublicMedicine> => {
     const existing = await tx.medicine.findUnique({
       where: { id },
-      select: { id: true, imageUrl: true },
+      select: {
+        id: true,
+        imageUrl: true,
+        form: true,
+        stripsPerPack: true,
+        unitsPerStrip: true,
+        packQuantity: true,
+      },
     });
     if (!existing) throw medicineNotFound();
 
@@ -784,11 +852,63 @@ export const updateMedicine = async (
           : null
         : undefined;
 
+    const effectiveForm = input.form ?? existing.form;
     const dataToUpdate: Record<string, unknown> = {};
     if (input.name !== undefined) dataToUpdate.name = input.name;
     if (input.form !== undefined) dataToUpdate.form = input.form;
-    if (input.packQuantity !== undefined) dataToUpdate.packQuantity = input.packQuantity;
     if (input.packUnit !== undefined) dataToUpdate.packUnit = input.packUnit;
+
+    if (!isStripBasedForm(effectiveForm)) {
+      if (
+        (input.stripsPerPack !== undefined && input.stripsPerPack !== null) ||
+        (input.unitsPerStrip !== undefined && input.unitsPerStrip !== null)
+      ) {
+        throw new AppError(
+          400,
+          'INVALID_PACKAGING',
+          'Strip packaging fields (stripsPerPack, unitsPerStrip) are only applicable to TABLET and CAPSULE dosage forms',
+        );
+      }
+      if (existing.stripsPerPack !== null || existing.unitsPerStrip !== null) {
+        dataToUpdate.stripsPerPack = null;
+        dataToUpdate.unitsPerStrip = null;
+      }
+      if (input.packQuantity !== undefined) {
+        dataToUpdate.packQuantity = input.packQuantity;
+      }
+    } else if (input.stripsPerPack !== undefined || input.unitsPerStrip !== undefined) {
+      if (input.stripsPerPack === null && (input.unitsPerStrip === null || input.unitsPerStrip === undefined)) {
+        dataToUpdate.stripsPerPack = null;
+        dataToUpdate.unitsPerStrip = null;
+        if (input.packQuantity !== undefined) {
+          dataToUpdate.packQuantity = input.packQuantity;
+        }
+      } else if (input.unitsPerStrip === null && (input.stripsPerPack === null || input.stripsPerPack === undefined)) {
+        dataToUpdate.stripsPerPack = null;
+        dataToUpdate.unitsPerStrip = null;
+        if (input.packQuantity !== undefined) {
+          dataToUpdate.packQuantity = input.packQuantity;
+        }
+      } else {
+        const nextStrips = input.stripsPerPack !== undefined ? input.stripsPerPack : existing.stripsPerPack;
+        const nextUnits = input.unitsPerStrip !== undefined ? input.unitsPerStrip : existing.unitsPerStrip;
+        if (nextStrips === null || nextUnits === null) {
+          throw new AppError(
+            400,
+            'INVALID_PACKAGING',
+            'Both stripsPerPack and unitsPerStrip must be provided together',
+          );
+        }
+        dataToUpdate.stripsPerPack = nextStrips;
+        dataToUpdate.unitsPerStrip = nextUnits;
+        dataToUpdate.packQuantity = nextStrips * nextUnits;
+      }
+    } else if (input.packQuantity !== undefined) {
+      // Only apply packQuantity directly when strip packaging is not active
+      if (existing.stripsPerPack === null && existing.unitsPerStrip === null) {
+        dataToUpdate.packQuantity = input.packQuantity;
+      }
+    }
     if (input.shortDescription !== undefined) dataToUpdate.shortDescription = input.shortDescription;
     if (input.imageUrl !== undefined) dataToUpdate.imageUrl = input.imageUrl;
     if (input.uses !== undefined) dataToUpdate.uses = input.uses;

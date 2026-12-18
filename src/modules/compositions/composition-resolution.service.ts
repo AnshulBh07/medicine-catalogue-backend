@@ -1,5 +1,6 @@
 import { Prisma, type $Enums, type CompositionSalt } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
+import { normalizeSaltName } from '../../common/salt.utils.js';
 import {
   canonicalizeVerifiedSpelling,
   normalizeSaltNameForResolution,
@@ -91,8 +92,10 @@ export const acquireAdvisoryXactLocks = async (
 };
 
 const normalizeRawName = (item: BulkSaltInputItem): string | undefined => {
-  const raw = (item.name || item.saltName)?.trim().replace(/\s+/g, ' ');
-  return raw && raw.length > 0 ? raw : undefined;
+  const raw = item.name || item.saltName;
+  if (!raw) return undefined;
+  const normalized = normalizeSaltName(raw);
+  return normalized.length > 0 ? normalized : undefined;
 };
 
 const canonicalKeyForSaltName = (rawName: string): string => {
@@ -337,11 +340,11 @@ export const resolveSaltsAndCompositionSaltsBulk = async (
   if (unmatchedWithNames.length > 0) {
     // Acquire deterministic transaction-scoped advisory locks on missing salt keys
     // so concurrent requests cannot insert duplicate case/spelling variants.
-    const lockKeys = unmatchedWithNames.map((idx) => {
+    const lockKeys = unmatchedWithNames.flatMap((idx) => {
       const entry = normalizedItems[idx]!;
       return options.enableVerifiedSpellingMatch
-        ? `salt:${entry.canonicalKey!}`
-        : `salt:${entry.lowerName!}`;
+        ? [`salt:${entry.lowerName!}`, `salt:${entry.canonicalKey!}`]
+        : [`salt:${entry.lowerName!}`];
     });
     await acquireAdvisoryXactLocks(tx, lockKeys);
 

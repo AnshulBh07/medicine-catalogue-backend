@@ -2,11 +2,13 @@ import { $Enums } from '@prisma/client/index';
 import { z } from 'zod';
 import {
   boundedJsonValue,
+  optionalNullablePositiveInt,
   strictMoney,
   strictPackQuantity,
   strictPercent,
   strictStrengthAmount,
 } from '../../common/validation.utils.js';
+import { isStripBasedForm } from '../../common/packaging.utils.js';
 
 const optionalText = (max: number) => z.string().trim().max(max).nullable().optional();
 const optionalUrl = (max = 2048) => z.string().trim().url().max(max).nullable().optional();
@@ -136,8 +138,10 @@ const validateDuplicateSalts = (
 const medicineFields = {
   name: z.string().trim().min(1).max(255),
   form: z.enum($Enums.MedicineForm),
-  packQuantity,
+  packQuantity: packQuantity.optional(),
   packUnit: z.enum($Enums.MedicinePackUnit),
+  stripsPerPack: optionalNullablePositiveInt('Strips per pack'),
+  unitsPerStrip: optionalNullablePositiveInt('Units per strip'),
   shortDescription: optionalText(100000),
   imageUrl: optionalUrl(2048),
   uses: optionalText(100000),
@@ -231,6 +235,33 @@ export const createMedicineSchema = z
 
     if (data.salts) validateDuplicateSalts(data.salts, context, 'salts');
     if (data.compositionSalts) validateDuplicateSalts(data.compositionSalts, context, 'compositionSalts');
+
+    const hasStrips = data.stripsPerPack !== undefined && data.stripsPerPack !== null;
+    const hasUnitsPerStrip = data.unitsPerStrip !== undefined && data.unitsPerStrip !== null;
+
+    if (hasStrips !== hasUnitsPerStrip) {
+      context.addIssue({
+        code: 'custom',
+        path: [hasStrips ? 'unitsPerStrip' : 'stripsPerPack'],
+        message: 'Both stripsPerPack and unitsPerStrip must be provided together',
+      });
+    }
+
+    if ((hasStrips || hasUnitsPerStrip) && !isStripBasedForm(data.form)) {
+      context.addIssue({
+        code: 'custom',
+        path: [hasStrips ? 'stripsPerPack' : 'unitsPerStrip'],
+        message: 'Strip packaging fields (stripsPerPack, unitsPerStrip) are only applicable to TABLET and CAPSULE dosage forms',
+      });
+    }
+
+    if (!hasStrips && !hasUnitsPerStrip && data.packQuantity === undefined) {
+      context.addIssue({
+        code: 'custom',
+        path: ['packQuantity'],
+        message: 'Pack quantity is required when strip packaging is not provided',
+      });
+    }
   });
 
 export const updateMedicineSchema = z
@@ -260,6 +291,33 @@ export const updateMedicineSchema = z
     }
     if (data.salts) validateDuplicateSalts(data.salts, context, 'salts');
     if (data.compositionSalts) validateDuplicateSalts(data.compositionSalts, context, 'compositionSalts');
+
+    const hasStrips = data.stripsPerPack !== undefined && data.stripsPerPack !== null;
+    const hasUnitsPerStrip = data.unitsPerStrip !== undefined && data.unitsPerStrip !== null;
+    const clearedStrips = data.stripsPerPack === null;
+    const clearedUnitsPerStrip = data.unitsPerStrip === null;
+
+    if (hasStrips && clearedUnitsPerStrip) {
+      context.addIssue({
+        code: 'custom',
+        path: ['unitsPerStrip'],
+        message: 'Both stripsPerPack and unitsPerStrip must be provided together',
+      });
+    }
+    if (hasUnitsPerStrip && clearedStrips) {
+      context.addIssue({
+        code: 'custom',
+        path: ['stripsPerPack'],
+        message: 'Both stripsPerPack and unitsPerStrip must be provided together',
+      });
+    }
+    if ((hasStrips || hasUnitsPerStrip) && data.form !== undefined && !isStripBasedForm(data.form)) {
+      context.addIssue({
+        code: 'custom',
+        path: [hasStrips ? 'stripsPerPack' : 'unitsPerStrip'],
+        message: 'Strip packaging fields (stripsPerPack, unitsPerStrip) are only applicable to TABLET and CAPSULE dosage forms',
+      });
+    }
   });
 
 export const medicineIdSchema = z.object({
@@ -282,6 +340,7 @@ export const listMedicinesSchema = z.object({
   form: z.enum($Enums.MedicineForm).optional(),
   manufacturerId: z.string().uuid().optional(),
   mrId: z.string().uuid().optional(),
+  saltId: z.string().uuid().optional(),
   minPrice: z.coerce.number().min(0).optional(),
   maxPrice: z.coerce.number().min(0).optional(),
   minMrp: z.coerce.number().min(0).optional(),
