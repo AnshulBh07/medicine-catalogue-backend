@@ -1,7 +1,12 @@
 import { Prisma, type Batch, type CommercialDetails, type Composition, type Manufacturer, type Medicine, type MR, type User } from '@prisma/client/index';
 import { calculateCommercialMetrics } from '../../common/commercial.utils.js';
 import { AppError } from '../../common/errors/app-error.js';
-import { calculateTotalUnits, isStripBasedForm } from '../../common/packaging.utils.js';
+import {
+  calculateTotalUnits,
+  isMissingStripPackagingColumnError,
+  isStripBasedForm,
+  LEGACY_MEDICINE_SCALAR_SELECT,
+} from '../../common/packaging.utils.js';
 import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { r2StorageService } from '../../services/storage/r2.service.js';
@@ -41,7 +46,9 @@ type BatchWithCommercial = Batch & {
   commercialDetails: CommercialDetailsSummary | null;
 };
 
-type MedicineRecord = Medicine & {
+type MedicineRecord = Omit<Medicine, 'stripsPerPack' | 'unitsPerStrip'> & {
+  stripsPerPack?: number | null;
+  unitsPerStrip?: number | null;
   composition: CompositionReference;
   manufacturer: ManufacturerReference;
   mr: MrReference | null;
@@ -98,6 +105,29 @@ const medicineInclude = {
     },
   },
 } as const;
+
+const legacyMedicineSelect = {
+  ...LEGACY_MEDICINE_SCALAR_SELECT,
+  ...medicineInclude,
+} as const;
+
+let hasLoggedMissingStripColumnsWarning = false;
+
+const logMissingStripColumnsFallback = (operation: string, error: unknown): void => {
+  if (hasLoggedMissingStripColumnsWarning) return;
+  hasLoggedMissingStripColumnsWarning = true;
+  logger.warn(
+    { err: error, operation },
+    'Medicine strip packaging columns (stripsPerPack/unitsPerStrip) are missing in the database; falling back to legacy Medicine column selection. Run `npm run prisma:migrate:prod` to apply migration 20261218000000_packaging_strip_fields_and_ci_salt_uniqueness.',
+  );
+};
+
+const missingStripColumnsWriteError = (): AppError =>
+  new AppError(
+    503,
+    'SCHEMA_MIGRATION_REQUIRED',
+    'Strip packaging fields cannot be saved until the pending database migration is applied',
+  );
 
 type ReferenceStore = {
   composition: {
@@ -335,39 +365,64 @@ export const listMedicines = async (
     sortBy !== 'mrp' &&
     sortBy !== 'margin';
 
-  const medicines = await db.medicine.findMany({
-    where: {
-      ...(input.includeInactive ? {} : { active: true }),
-      ...(input.search
-        ? {
-            OR: [
-              { name: { contains: input.search, mode: 'insensitive' } },
-              { manufacturer: { name: { contains: input.search, mode: 'insensitive' } } },
-              { composition: { displayText: { contains: input.search, mode: 'insensitive' } } },
-            ],
-          }
-        : {}),
-      ...(input.form ? { form: input.form } : {}),
-      ...(input.manufacturerId ? { manufacturerId: input.manufacturerId } : {}),
-      ...(input.mrId ? { mrId: input.mrId } : {}),
-      ...(input.saltId
-        ? {
-            composition: {
-              compositionSaltLinks: {
-                some: {
-                  compositionSalt: {
-                    saltId: input.saltId,
-                  },
+  const where = {
+    ...(input.includeInactive ? {} : { active: true }),
+    ...(input.search
+      ? {
+          OR: [
+            { name: { contains: input.search, mode: 'insensitive' as const } },
+            { manufacturer: { name: { contains: input.search, mode: 'insensitive' as const } } },
+            { composition: { displayText: { contains: input.search, mode: 'insensitive' as const } } },
+          ],
+        }
+      : {}),
+    ...(input.form ? { form: input.form } : {}),
+    ...(input.manufacturerId ? { manufacturerId: input.manufacturerId } : {}),
+    ...(input.mrId ? { mrId: input.mrId } : {}),
+    ...(input.saltId
+      ? {
+          composition: {
+            compositionSaltLinks: {
+              some: {
+                compositionSalt: {
+                  saltId: input.saltId,
                 },
               },
             },
-          }
-        : {}),
-    },
-    include: medicineInclude,
-    orderBy: getOrderBy(sortBy, sortOrder),
-    ...(canApplyDbTake ? { take: input.limit } : {}),
-  });
+          },
+        }
+      : {}),
+  };
+  const orderBy = getOrderBy(sortBy, sortOrder);
+  const takeArg = canApplyDbTake ? { take: input.limit } : {};
+
+  let medicines: MedicineRecord[];
+  try {
+    medicines = await db.medicine.findMany({
+      where,
+      include: medicineInclude,
+      orderBy,
+      ...takeArg,
+    });
+  } catch (error) {
+    if (!isMissingStripPackagingColumnError(error)) {
+      throw error;
+    }
+    logMissingStripColumnsFallback('listMedicines', error);
+    medicines = await (
+      db.medicine.findMany as unknown as (args: {
+        where: typeof where;
+        select: typeof legacyMedicineSelect;
+        orderBy: typeof orderBy;
+        take?: number;
+      }) => PromiseLike<MedicineRecord[]>
+    )({
+      where,
+      select: legacyMedicineSelect,
+      orderBy,
+      ...takeArg,
+    });
+  }
 
   let entries = medicines.map((medicine) => ({
     medicine: toPublicMedicine(medicine),
@@ -417,7 +472,24 @@ export const getMedicine = async (
   includeInactive: boolean,
   db: MedicineStore = prisma,
 ): Promise<PublicMedicine> => {
-  const medicine = await db.medicine.findUnique({ where: { id }, include: medicineInclude });
+  let medicine: MedicineRecord | null;
+  try {
+    medicine = await db.medicine.findUnique({ where: { id }, include: medicineInclude });
+  } catch (error) {
+    if (!isMissingStripPackagingColumnError(error)) {
+      throw error;
+    }
+    logMissingStripColumnsFallback('getMedicine', error);
+    medicine = await (
+      db.medicine.findUnique as unknown as (args: {
+        where: { id: string };
+        select: typeof legacyMedicineSelect;
+      }) => PromiseLike<MedicineRecord | null>
+    )({
+      where: { id },
+      select: legacyMedicineSelect,
+    });
+  }
   if (!medicine || (!includeInactive && !medicine.active)) throw medicineNotFound();
   return toPublicMedicine(medicine);
 };
@@ -618,7 +690,10 @@ export const createMedicine = async (
   // Validate initial batch dates and assemble payload before opening a DB transaction
   const initialBatch = extractInitialBatchPayload(input);
 
-  const created = await (db as unknown as typeof prisma).$transaction(async (tx) => {
+  const runCreate = async (
+    tx: Prisma.TransactionClient,
+    useLegacySchema: boolean,
+  ): Promise<PublicMedicine> => {
     const resolvedManufacturer = await resolveManufacturer(tx, {
       manufacturerId: input.manufacturerId,
       manufacturerName: input.manufacturerName,
@@ -657,6 +732,10 @@ export const createMedicine = async (
       input.unitsPerStrip !== undefined &&
       input.unitsPerStrip !== null;
 
+    if (useLegacySchema && hasStripPackaging) {
+      throw missingStripColumnsWriteError();
+    }
+
     const resolvedStripsPerPack = hasStripPackaging ? input.stripsPerPack! : null;
     const resolvedUnitsPerStrip = hasStripPackaging ? input.unitsPerStrip! : null;
     const derivedTotalUnits = calculateTotalUnits(resolvedStripsPerPack, resolvedUnitsPerStrip);
@@ -670,31 +749,45 @@ export const createMedicine = async (
       );
     }
 
-    let createdMedicine: Medicine;
+    let createdMedicine: Omit<Medicine, 'stripsPerPack' | 'unitsPerStrip'> & {
+      stripsPerPack?: number | null;
+      unitsPerStrip?: number | null;
+    };
+    const baseData = {
+      name: input.name,
+      compositionId: resolvedComposition.id,
+      form: input.form,
+      packQuantity: resolvedPackQuantity,
+      packUnit: input.packUnit,
+      shortDescription: input.shortDescription ?? null,
+      imageUrl: input.imageUrl ?? null,
+      uses: input.uses ?? null,
+      recommendedAgeGroup: input.recommendedAgeGroup ?? null,
+      directions: input.directions ?? null,
+      warnings: input.warnings ?? null,
+      storageInstructions: input.storageInstructions ?? null,
+      barcode: input.barcode ? (input.barcode.trim() || null) : null,
+      prescriptionRequired: input.prescriptionRequired,
+      manufacturerId: resolvedManufacturer.id,
+      mrId: input.mrId ?? null,
+      active: true as const,
+    };
+
     try {
-      createdMedicine = await tx.medicine.create({
-        data: {
-          name: input.name,
-          compositionId: resolvedComposition.id,
-          form: input.form,
-          packQuantity: resolvedPackQuantity,
-          packUnit: input.packUnit,
-          stripsPerPack: resolvedStripsPerPack,
-          unitsPerStrip: resolvedUnitsPerStrip,
-          shortDescription: input.shortDescription ?? null,
-          imageUrl: input.imageUrl ?? null,
-          uses: input.uses ?? null,
-          recommendedAgeGroup: input.recommendedAgeGroup ?? null,
-          directions: input.directions ?? null,
-          warnings: input.warnings ?? null,
-          storageInstructions: input.storageInstructions ?? null,
-          barcode: input.barcode ? (input.barcode.trim() || null) : null,
-          prescriptionRequired: input.prescriptionRequired,
-          manufacturerId: resolvedManufacturer.id,
-          mrId: input.mrId ?? null,
-          active: true,
-        },
-      });
+      if (useLegacySchema) {
+        createdMedicine = await tx.medicine.create({
+          data: baseData,
+          select: LEGACY_MEDICINE_SCALAR_SELECT,
+        });
+      } else {
+        createdMedicine = await tx.medicine.create({
+          data: {
+            ...baseData,
+            stripsPerPack: resolvedStripsPerPack,
+            unitsPerStrip: resolvedUnitsPerStrip,
+          },
+        });
+      }
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new AppError(409, 'DUPLICATE_BARCODE', 'A medicine with this barcode already exists');
@@ -758,7 +851,24 @@ export const createMedicine = async (
       createdAt: createdMedicine.createdAt,
       updatedAt: createdMedicine.updatedAt,
     };
-  }, MEDICINE_TX_OPTIONS);
+  };
+
+  let created: PublicMedicine;
+  try {
+    created = await (db as unknown as typeof prisma).$transaction(
+      (tx) => runCreate(tx, false),
+      MEDICINE_TX_OPTIONS,
+    );
+  } catch (error) {
+    if (!isMissingStripPackagingColumnError(error)) {
+      throw error;
+    }
+    logMissingStripColumnsFallback('createMedicine', error);
+    created = await (db as unknown as typeof prisma).$transaction(
+      (tx) => runCreate(tx, true),
+      MEDICINE_TX_OPTIONS,
+    );
+  }
 
   try {
     await NotificationService.createForRole(
@@ -790,18 +900,31 @@ export const updateMedicine = async (
 ): Promise<PublicMedicine> => {
   let oldImageUrlToDelete: string | null = null;
 
-  const runUpdate = async (tx: Prisma.TransactionClient): Promise<PublicMedicine> => {
-    const existing = await tx.medicine.findUnique({
-      where: { id },
-      select: {
-        id: true,
-        imageUrl: true,
-        form: true,
-        stripsPerPack: true,
-        unitsPerStrip: true,
-        packQuantity: true,
-      },
-    });
+  const runUpdate = async (
+    tx: Prisma.TransactionClient,
+    useLegacySchema: boolean,
+  ): Promise<PublicMedicine> => {
+    const existing = useLegacySchema
+      ? await tx.medicine.findUnique({
+          where: { id },
+          select: {
+            id: true,
+            imageUrl: true,
+            form: true,
+            packQuantity: true,
+          },
+        }).then((row) => (row ? { ...row, stripsPerPack: null, unitsPerStrip: null } : null))
+      : await tx.medicine.findUnique({
+          where: { id },
+          select: {
+            id: true,
+            imageUrl: true,
+            form: true,
+            stripsPerPack: true,
+            unitsPerStrip: true,
+            packQuantity: true,
+          },
+        });
     if (!existing) throw medicineNotFound();
 
     if (
@@ -858,11 +981,19 @@ export const updateMedicine = async (
     if (input.form !== undefined) dataToUpdate.form = input.form;
     if (input.packUnit !== undefined) dataToUpdate.packUnit = input.packUnit;
 
-    if (!isStripBasedForm(effectiveForm)) {
-      if (
-        (input.stripsPerPack !== undefined && input.stripsPerPack !== null) ||
-        (input.unitsPerStrip !== undefined && input.unitsPerStrip !== null)
-      ) {
+    const hasExplicitNonNullStripInput =
+      (input.stripsPerPack !== undefined && input.stripsPerPack !== null) ||
+      (input.unitsPerStrip !== undefined && input.unitsPerStrip !== null);
+
+    if (useLegacySchema) {
+      if (hasExplicitNonNullStripInput) {
+        throw missingStripColumnsWriteError();
+      }
+      if (input.packQuantity !== undefined) {
+        dataToUpdate.packQuantity = input.packQuantity;
+      }
+    } else if (!isStripBasedForm(effectiveForm)) {
+      if (hasExplicitNonNullStripInput) {
         throw new AppError(
           400,
           'INVALID_PACKAGING',
@@ -925,11 +1056,17 @@ export const updateMedicine = async (
 
     let updatedMedicine: MedicineRecord;
     try {
-      updatedMedicine = (await tx.medicine.update({
-        where: { id },
-        data: dataToUpdate,
-        include: medicineInclude,
-      })) as MedicineRecord;
+      updatedMedicine = useLegacySchema
+        ? ((await tx.medicine.update({
+            where: { id },
+            data: dataToUpdate,
+            select: legacyMedicineSelect,
+          })) as MedicineRecord)
+        : ((await tx.medicine.update({
+            where: { id },
+            data: dataToUpdate,
+            include: medicineInclude,
+          })) as MedicineRecord);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new AppError(409, 'DUPLICATE_BARCODE', 'A medicine with this barcode already exists');
@@ -1081,7 +1218,23 @@ export const updateMedicine = async (
     return toPublicMedicine(updatedMedicine);
   };
 
-  const result = await (db as unknown as typeof prisma).$transaction(runUpdate, MEDICINE_TX_OPTIONS);
+  let result: PublicMedicine;
+  try {
+    result = await (db as unknown as typeof prisma).$transaction(
+      (tx) => runUpdate(tx, false),
+      MEDICINE_TX_OPTIONS,
+    );
+  } catch (error) {
+    if (!isMissingStripPackagingColumnError(error)) {
+      throw error;
+    }
+    logMissingStripColumnsFallback('updateMedicine', error);
+    oldImageUrlToDelete = null;
+    result = await (db as unknown as typeof prisma).$transaction(
+      (tx) => runUpdate(tx, true),
+      MEDICINE_TX_OPTIONS,
+    );
+  }
 
   if (oldImageUrlToDelete) {
     try {
@@ -1120,15 +1273,70 @@ export const deactivateMedicine = async (
   id: string,
   db: MedicineStore = prisma,
 ): Promise<PublicMedicine> => {
-  const existing = await db.medicine.findUnique({ where: { id }, include: medicineInclude });
+  let useLegacySchema = false;
+  let existing: MedicineRecord | null;
+  try {
+    existing = await db.medicine.findUnique({ where: { id }, include: medicineInclude });
+  } catch (error) {
+    if (!isMissingStripPackagingColumnError(error)) {
+      throw error;
+    }
+    logMissingStripColumnsFallback('deactivateMedicine', error);
+    useLegacySchema = true;
+    existing = await (
+      db.medicine.findUnique as unknown as (args: {
+        where: { id: string };
+        select: typeof legacyMedicineSelect;
+      }) => PromiseLike<MedicineRecord | null>
+    )({
+      where: { id },
+      select: legacyMedicineSelect,
+    });
+  }
   if (!existing) throw medicineNotFound();
   if (!existing.active) return toPublicMedicine(existing);
 
-  const result = toPublicMedicine((await db.medicine.update({
-    where: { id },
-    data: { active: false, ...(existing.imageUrl ? { imageUrl: null } : {}) },
-    include: medicineInclude,
-  })) as MedicineRecord);
+  const updateData = { active: false, ...(existing.imageUrl ? { imageUrl: null } : {}) };
+  let updatedRecord: MedicineRecord;
+  if (useLegacySchema) {
+    updatedRecord = await (
+      db.medicine.update as unknown as (args: {
+        where: { id: string };
+        data: typeof updateData;
+        select: typeof legacyMedicineSelect;
+      }) => PromiseLike<MedicineRecord>
+    )({
+      where: { id },
+      data: updateData,
+      select: legacyMedicineSelect,
+    });
+  } else {
+    try {
+      updatedRecord = (await db.medicine.update({
+        where: { id },
+        data: updateData,
+        include: medicineInclude,
+      })) as MedicineRecord;
+    } catch (error) {
+      if (!isMissingStripPackagingColumnError(error)) {
+        throw error;
+      }
+      logMissingStripColumnsFallback('deactivateMedicine', error);
+      updatedRecord = await (
+        db.medicine.update as unknown as (args: {
+          where: { id: string };
+          data: typeof updateData;
+          select: typeof legacyMedicineSelect;
+        }) => PromiseLike<MedicineRecord>
+      )({
+        where: { id },
+        data: updateData,
+        select: legacyMedicineSelect,
+      });
+    }
+  }
+
+  const result = toPublicMedicine(updatedRecord);
 
   if (existing.imageUrl) {
     try {

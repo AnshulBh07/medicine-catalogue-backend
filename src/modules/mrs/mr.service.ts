@@ -1,6 +1,10 @@
 import { Prisma, type MR, type Medicine, type Manufacturer } from '@prisma/client/index';
 import { AppError } from '../../common/errors/app-error.js';
-import { calculateTotalUnits } from '../../common/packaging.utils.js';
+import {
+  calculateTotalUnits,
+  isMissingStripPackagingColumnError,
+  LEGACY_MEDICINE_SCALAR_SELECT,
+} from '../../common/packaging.utils.js';
 import { logger } from '../../lib/logger.js';
 import { prisma } from '../../lib/prisma.js';
 import { NotificationService } from '../notifications/notification.service.js';
@@ -402,34 +406,69 @@ export const deactivateMr = async (
   return publicMr;
 };
 
+const mrMedicineInclude = {
+  composition: { select: { id: true, displayText: true } },
+  manufacturer: { select: { id: true, name: true } },
+  mr: { select: { id: true, name: true, company: true, phone: true } },
+  batches: {
+    orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
+    take: 1,
+    include: {
+      commercialDetails: { select: { mrp: true } },
+    },
+  },
+} satisfies Prisma.MedicineInclude;
+
+const legacyMrMedicineSelect = {
+  ...LEGACY_MEDICINE_SCALAR_SELECT,
+  ...mrMedicineInclude,
+} satisfies Prisma.MedicineSelect;
+
+type MrMedicineRecord = Omit<Medicine, 'stripsPerPack' | 'unitsPerStrip'> & {
+  stripsPerPack?: number | null;
+  unitsPerStrip?: number | null;
+  composition: { id: string; displayText: string };
+  manufacturer: { id: string; name: string };
+  mr: { id: string; name: string; company: string | null; phone: string | null } | null;
+  batches: Array<{ commercialDetails: { mrp: Prisma.Decimal } | null }>;
+};
+
 export const getMrMedicines = async (
   mrId: string,
   includeInactive: boolean = false,
 ): Promise<{ medicines: PublicMedicine[]; count: number }> => {
+  const medicineWhere = {
+    mrId,
+    ...(includeInactive ? {} : { active: true }),
+  };
+
   const [mr, medicines] = await Promise.all([
     prisma.mR.findUnique({
       where: { id: mrId },
       select: { id: true, active: true },
     }),
-    prisma.medicine.findMany({
-      where: {
-        mrId,
-        ...(includeInactive ? {} : { active: true }),
-      },
-      include: {
-        composition: { select: { id: true, displayText: true } },
-        manufacturer: { select: { id: true, name: true } },
-        mr: { select: { id: true, name: true, company: true, phone: true } },
-        batches: {
-          orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
-          take: 1,
-          include: {
-            commercialDetails: { select: { mrp: true } },
-          },
-        },
-      },
-      orderBy: { name: 'asc' },
-    }),
+    (async (): Promise<MrMedicineRecord[]> => {
+      try {
+        return await prisma.medicine.findMany({
+          where: medicineWhere,
+          include: mrMedicineInclude,
+          orderBy: { name: 'asc' },
+        });
+      } catch (error) {
+        if (!isMissingStripPackagingColumnError(error)) {
+          throw error;
+        }
+        logger.warn(
+          { err: error, mrId },
+          'Medicine strip packaging columns missing in database; falling back to legacy select in getMrMedicines',
+        );
+        return await prisma.medicine.findMany({
+          where: medicineWhere,
+          select: legacyMrMedicineSelect,
+          orderBy: { name: 'asc' },
+        });
+      }
+    })(),
   ]);
   if (!mr || (!includeInactive && !mr.active)) throw mrNotFound();
 
@@ -478,75 +517,86 @@ export const assignMrMedicines = async (
   const uniqueIds = [...new Set(input.medicineIds)];
 
   // Execute validation + assignment atomically inside transaction (AUD-041)
-  const updatedMedicines = await prisma.$transaction(async (tx) => {
-    const mr = await tx.mR.findUnique({ where: { id: mrId } });
-    if (!mr) throw mrNotFound();
-    if (!mr.active) {
-      throw new AppError(409, 'INACTIVE_MR', 'Cannot assign medicines to an inactive representative');
-    }
-
-    if (uniqueIds.length > 0) {
-      const existingMedicines = await tx.medicine.findMany({
-        where: { id: { in: uniqueIds } },
-        select: {
-          id: true,
-          name: true,
-          mrId: true,
-          mr: { select: { id: true, name: true } },
-        },
-      });
-
-      if (existingMedicines.length !== uniqueIds.length) {
-        throw new AppError(404, 'MEDICINE_NOT_FOUND', 'One or more specified medicines do not exist');
+  const runAssign = (useLegacySchema: boolean): Promise<MrMedicineRecord[]> =>
+    prisma.$transaction(async (tx) => {
+      const mr = await tx.mR.findUnique({ where: { id: mrId } });
+      if (!mr) throw mrNotFound();
+      if (!mr.active) {
+        throw new AppError(409, 'INACTIVE_MR', 'Cannot assign medicines to an inactive representative');
       }
 
-      // Check for conflict with other MR assignments
-      const conflicting = existingMedicines.filter((m) => m.mrId && m.mrId !== mrId);
-      if (conflicting.length > 0 && !input.allowReassign) {
-        const firstConflict = conflicting[0]!;
-        throw new AppError(
-          409,
-          'ASSIGNMENT_CONFLICT',
-          `Medicine '${firstConflict.name}' is already assigned to representative '${firstConflict.mr?.name || 'another representative'}'.`,
-        );
-      }
-    }
-
-    // 1. Unassign medicines previously assigned to this MR that are not in uniqueIds
-    await tx.medicine.updateMany({
-      where: {
-        mrId,
-        id: { notIn: uniqueIds },
-      },
-      data: { mrId: null },
-    });
-
-    // 2. Assign medicines in uniqueIds to this MR
-    if (uniqueIds.length > 0) {
-      await tx.medicine.updateMany({
-        where: { id: { in: uniqueIds } },
-        data: { mrId },
-      });
-    }
-
-    // 3. Return updated list of medicines
-    return tx.medicine.findMany({
-      where: { mrId, active: true },
-      include: {
-        composition: { select: { id: true, displayText: true } },
-        manufacturer: { select: { id: true, name: true } },
-        mr: { select: { id: true, name: true, company: true, phone: true } },
-        batches: {
-          orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }],
-          take: 1,
-          include: {
-            commercialDetails: { select: { mrp: true } },
+      if (uniqueIds.length > 0) {
+        const existingMedicines = await tx.medicine.findMany({
+          where: { id: { in: uniqueIds } },
+          select: {
+            id: true,
+            name: true,
+            mrId: true,
+            mr: { select: { id: true, name: true } },
           },
+        });
+
+        if (existingMedicines.length !== uniqueIds.length) {
+          throw new AppError(404, 'MEDICINE_NOT_FOUND', 'One or more specified medicines do not exist');
+        }
+
+        // Check for conflict with other MR assignments
+        const conflicting = existingMedicines.filter((m) => m.mrId && m.mrId !== mrId);
+        if (conflicting.length > 0 && !input.allowReassign) {
+          const firstConflict = conflicting[0]!;
+          throw new AppError(
+            409,
+            'ASSIGNMENT_CONFLICT',
+            `Medicine '${firstConflict.name}' is already assigned to representative '${firstConflict.mr?.name || 'another representative'}'.`,
+          );
+        }
+      }
+
+      // 1. Unassign medicines previously assigned to this MR that are not in uniqueIds
+      await tx.medicine.updateMany({
+        where: {
+          mrId,
+          id: { notIn: uniqueIds },
         },
-      },
-      orderBy: { name: 'asc' },
+        data: { mrId: null },
+      });
+
+      // 2. Assign medicines in uniqueIds to this MR
+      if (uniqueIds.length > 0) {
+        await tx.medicine.updateMany({
+          where: { id: { in: uniqueIds } },
+          data: { mrId },
+        });
+      }
+
+      // 3. Return updated list of medicines
+      if (useLegacySchema) {
+        return tx.medicine.findMany({
+          where: { mrId, active: true },
+          select: legacyMrMedicineSelect,
+          orderBy: { name: 'asc' },
+        });
+      }
+      return tx.medicine.findMany({
+        where: { mrId, active: true },
+        include: mrMedicineInclude,
+        orderBy: { name: 'asc' },
+      });
     });
-  });
+
+  let updatedMedicines: MrMedicineRecord[];
+  try {
+    updatedMedicines = await runAssign(false);
+  } catch (error) {
+    if (!isMissingStripPackagingColumnError(error)) {
+      throw error;
+    }
+    logger.warn(
+      { err: error, mrId },
+      'Medicine strip packaging columns missing in database; falling back to legacy select in assignMrMedicines',
+    );
+    updatedMedicines = await runAssign(true);
+  }
 
   const publicMedicines: PublicMedicine[] = updatedMedicines.map((m) => {
     const stripsPerPack = m.stripsPerPack ?? null;
