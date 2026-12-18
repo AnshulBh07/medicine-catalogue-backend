@@ -347,47 +347,41 @@ export class MedicineResearchService {
 
     // 2. Single-flight deduplication for simultaneous identical canonical lookups
     //    Uses decoupled per-caller abort isolation so one client disconnecting never aborts another caller.
-    const inFlightKey = `${identity.cacheKey}|${this.useGeminiGoogleSearch ? 'gs' : 'reg'}`;
-    if (!input.bypassCache) {
-      let singleFlightHit = false;
-      return this.singleFlight.run(
-        inFlightKey,
-        (sharedSignal) =>
-          this.executeFreshResearch(input, identity, startedAt, {
-            signal: sharedSignal,
-            correlationId,
-            receivedAt,
-            identityDurationMs,
-            singleFlightHit: false,
-          }),
-        {
-          signal: options?.signal,
-          onCoalesced: () => {
-            singleFlightHit = true;
-            this.log.info(
-              {
-                event: 'medicine_research.lookup.coalesced',
-                correlationId,
-                receivedAt,
-                cacheKey: identity.cacheKey,
-                keyType: identity.keyType,
-                cacheHit: false,
-                singleFlightHit,
-              },
-              'Coalescing concurrent identical medicine research request onto in-flight lookup',
-            );
-          },
+    //    Even bypassCache ("Refresh Live") requests coalesce with other concurrent bypassCache requests
+    //    under a distinct key so duplicate taps cannot trigger redundant Gemini calls.
+    const baseInFlightKey = `${identity.cacheKey}|${this.useGeminiGoogleSearch ? 'gs' : 'reg'}`;
+    const inFlightKey = input.bypassCache ? `${baseInFlightKey}|bypass` : baseInFlightKey;
+    let singleFlightHit = false;
+    return this.singleFlight.run(
+      inFlightKey,
+      (sharedSignal) =>
+        this.executeFreshResearch(input, identity, startedAt, {
+          signal: sharedSignal,
+          correlationId,
+          receivedAt,
+          identityDurationMs,
+          singleFlightHit: false,
+        }),
+      {
+        signal: options?.signal,
+        onCoalesced: () => {
+          singleFlightHit = true;
+          this.log.info(
+            {
+              event: 'medicine_research.lookup.coalesced',
+              correlationId,
+              receivedAt,
+              cacheKey: identity.cacheKey,
+              keyType: identity.keyType,
+              bypassCache: Boolean(input.bypassCache),
+              cacheHit: false,
+              singleFlightHit,
+            },
+            'Coalescing concurrent identical medicine research request onto in-flight lookup',
+          );
         },
-      );
-    }
-
-    return this.executeFreshResearch(input, identity, startedAt, {
-      signal: options?.signal,
-      correlationId,
-      receivedAt,
-      identityDurationMs,
-      singleFlightHit: false,
-    });
+      },
+    );
   }
 
   private async executeFreshResearch(
@@ -557,6 +551,7 @@ export class MedicineResearchService {
     const geminiStartedAt = this.now();
     try {
       providerResult = await this.provider.generateContent({
+        feature: 'RESEARCH',
         contents: userPrompt,
         systemInstruction: MEDICINE_RESEARCH_SYSTEM_INSTRUCTION,
         ...(this.useGeminiGoogleSearch ? { tools: [{ googleSearch: {} }] } : {}),

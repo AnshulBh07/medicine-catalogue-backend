@@ -27,8 +27,18 @@ export const DEFAULT_GEMINI_MAX_RETRY_DELAY_MS = 8_000;
 export const MAX_GEMINI_ATTEMPTS = DEFAULT_GEMINI_MAX_RETRIES + 1; // 1 initial attempt + 2 retries by default
 export const HARD_MAX_GEMINI_ATTEMPTS = 6;
 
+export const GEMINI_FEATURE_NAMES = [
+  'RESEARCH',
+  'OCR',
+  'PURCHASE_INVOICE',
+  'UNKNOWN',
+] as const;
+
+export type GeminiFeatureName = (typeof GEMINI_FEATURE_NAMES)[number];
+
 interface AttemptHttpContext {
   retryAfterHeader?: string;
+  httpStatus?: number;
 }
 
 const attemptHttpContextStorage = new AsyncLocalStorage<AttemptHttpContext>();
@@ -36,11 +46,14 @@ const attemptHttpContextStorage = new AsyncLocalStorage<AttemptHttpContext>();
 const createRetryAfterCapturingFetch = (): typeof fetch => {
   return async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const response = await fetch(input, init);
-    if (!response.ok) {
-      const retryAfter = response.headers.get('retry-after');
-      const ctx = attemptHttpContextStorage.getStore();
-      if (retryAfter && ctx) {
-        ctx.retryAfterHeader = retryAfter;
+    const ctx = attemptHttpContextStorage.getStore();
+    if (ctx) {
+      ctx.httpStatus = response.status;
+      if (!response.ok) {
+        const retryAfter = response.headers.get('retry-after');
+        if (retryAfter) {
+          ctx.retryAfterHeader = retryAfter;
+        }
       }
     }
     return response;
@@ -87,6 +100,7 @@ export interface GeminiProviderDependencies {
 
 export interface GeminiGenerateContentInput {
   contents: ContentListUnion;
+  feature?: GeminiFeatureName;
   systemInstruction?: GenerateContentConfig['systemInstruction'];
   responseMimeType?: string;
   responseJsonSchema?: unknown;
@@ -112,12 +126,39 @@ export interface GeminiGenerateContentResult {
   model: string;
   primaryModel?: string;
   fallbackUsed?: boolean;
+  httpStatus?: number;
   durationMs: number;
   queueWaitMs?: number;
   geminiResponseReceivedAt?: string;
   attempts: number;
   usageMetadata?: GeminiUsageSummary;
   groundingMetadata?: GroundingMetadata;
+}
+
+export interface GeminiFeatureMetrics {
+  requests: number;
+  attempts: number;
+  retries: number;
+  successes: number;
+  failures: number;
+  fallbackActivations: number;
+  fallbackSuccesses: number;
+  fallbackFailures: number;
+  queueRejections: number;
+  cancellations: number;
+  timeouts: number;
+  totalQueueWaitMs: number;
+  totalDurationMs: number;
+  httpStatusCounts: Record<string, number>;
+  errorCategoryCounts: Record<string, number>;
+}
+
+export interface GeminiProviderMetricsSnapshot {
+  activeRequests: number;
+  queuedRequests: number;
+  maxConcurrent: number;
+  totals: GeminiFeatureMetrics;
+  byFeature: Record<GeminiFeatureName, GeminiFeatureMetrics>;
 }
 
 export interface GeminiProviderStatus {
@@ -150,8 +191,36 @@ interface ResolvedGeminiConfig {
 }
 
 interface ConcurrencyWaiter {
-  grant: () => void;
+  grant: () => boolean;
   reject: (err: GeminiProviderError) => void;
+}
+
+function createEmptyFeatureMetrics(): GeminiFeatureMetrics {
+  return {
+    requests: 0,
+    attempts: 0,
+    retries: 0,
+    successes: 0,
+    failures: 0,
+    fallbackActivations: 0,
+    fallbackSuccesses: 0,
+    fallbackFailures: 0,
+    queueRejections: 0,
+    cancellations: 0,
+    timeouts: 0,
+    totalQueueWaitMs: 0,
+    totalDurationMs: 0,
+    httpStatusCounts: {},
+    errorCategoryCounts: {},
+  };
+}
+
+function cloneFeatureMetrics(m: GeminiFeatureMetrics): GeminiFeatureMetrics {
+  return {
+    ...m,
+    httpStatusCounts: { ...m.httpStatusCounts },
+    errorCategoryCounts: { ...m.errorCategoryCounts },
+  };
 }
 
 const defaultClientFactory = ({ apiKey }: { apiKey: string }): GeminiSdkClient =>
@@ -174,6 +243,12 @@ export class GeminiProviderService {
   private readonly log: GeminiProviderLogger;
   private readonly random: () => number;
   private readonly now: () => number;
+  private metricsByFeature: Record<GeminiFeatureName, GeminiFeatureMetrics> = {
+    RESEARCH: createEmptyFeatureMetrics(),
+    OCR: createEmptyFeatureMetrics(),
+    PURCHASE_INVOICE: createEmptyFeatureMetrics(),
+    UNKNOWN: createEmptyFeatureMetrics(),
+  };
 
   constructor(
     configOverride?: GeminiProviderConfig,
@@ -184,6 +259,86 @@ export class GeminiProviderService {
     this.log = dependencies?.logger ?? defaultLogger;
     this.random = dependencies?.random ?? Math.random;
     this.now = dependencies?.now ?? (() => Date.now());
+  }
+
+  public resetMetrics(): void {
+    this.metricsByFeature = {
+      RESEARCH: createEmptyFeatureMetrics(),
+      OCR: createEmptyFeatureMetrics(),
+      PURCHASE_INVOICE: createEmptyFeatureMetrics(),
+      UNKNOWN: createEmptyFeatureMetrics(),
+    };
+  }
+
+  public getMetrics(): GeminiProviderMetricsSnapshot {
+    const config = this.getConfig();
+    const totals = createEmptyFeatureMetrics();
+    const byFeature = {} as Record<GeminiFeatureName, GeminiFeatureMetrics>;
+
+    for (const feature of GEMINI_FEATURE_NAMES) {
+      const m = this.metricsByFeature[feature];
+      byFeature[feature] = cloneFeatureMetrics(m);
+      totals.requests += m.requests;
+      totals.attempts += m.attempts;
+      totals.retries += m.retries;
+      totals.successes += m.successes;
+      totals.failures += m.failures;
+      totals.fallbackActivations += m.fallbackActivations;
+      totals.fallbackSuccesses += m.fallbackSuccesses;
+      totals.fallbackFailures += m.fallbackFailures;
+      totals.queueRejections += m.queueRejections;
+      totals.cancellations += m.cancellations;
+      totals.timeouts += m.timeouts;
+      totals.totalQueueWaitMs += m.totalQueueWaitMs;
+      totals.totalDurationMs += m.totalDurationMs;
+      for (const [status, count] of Object.entries(m.httpStatusCounts)) {
+        totals.httpStatusCounts[status] = (totals.httpStatusCounts[status] ?? 0) + count;
+      }
+      for (const [cat, count] of Object.entries(m.errorCategoryCounts)) {
+        totals.errorCategoryCounts[cat] = (totals.errorCategoryCounts[cat] ?? 0) + count;
+      }
+    }
+
+    return {
+      activeRequests: this.activeRequests,
+      queuedRequests: this.concurrencyQueue.length,
+      maxConcurrent: config.maxConcurrent,
+      totals,
+      byFeature,
+    };
+  }
+
+  private recordHttpStatusMetric(feature: GeminiFeatureName, httpStatus?: number): void {
+    if (httpStatus === undefined) return;
+    const key = String(httpStatus);
+    const bucket = this.metricsByFeature[feature];
+    bucket.httpStatusCounts[key] = (bucket.httpStatusCounts[key] ?? 0) + 1;
+  }
+
+  private recordFailureOutcomeMetrics(
+    feature: GeminiFeatureName,
+    err: GeminiProviderError,
+    durationMs: number,
+  ): void {
+    const bucket = this.metricsByFeature[feature];
+    bucket.failures += 1;
+    bucket.totalDurationMs += Math.max(0, durationMs);
+    bucket.errorCategoryCounts[err.category] =
+      (bucket.errorCategoryCounts[err.category] ?? 0) + 1;
+    if (err.terminationReason === 'CLIENT_CANCELLED') {
+      bucket.cancellations += 1;
+    } else if (
+      err.terminationReason === 'ATTEMPT_TIMEOUT' ||
+      err.terminationReason === 'DEADLINE_EXCEEDED' ||
+      err.terminationReason === 'PROVIDER_TIMEOUT'
+    ) {
+      bucket.timeouts += 1;
+    } else if (
+      err.terminationReason === 'QUEUE_TIMEOUT' ||
+      err.terminationReason === 'CONCURRENCY_REJECTED'
+    ) {
+      bucket.queueRejections += 1;
+    }
   }
 
   private getConfig(): ResolvedGeminiConfig {
@@ -333,19 +488,10 @@ export class GeminiProviderService {
   private async acquireConcurrencySlot(
     config: ResolvedGeminiConfig,
     deadlineAt: number,
+    feature: GeminiFeatureName,
     signal?: AbortSignal,
     correlationId?: string,
   ): Promise<number> {
-    if (this.activeRequests < config.maxConcurrent) {
-      this.activeRequests += 1;
-      return 0;
-    }
-
-    const queueStartedAt = this.now();
-    const maxQueueSize = config.maxConcurrent * 2;
-    const remainingBudgetMs = Math.max(0, deadlineAt - queueStartedAt);
-    const maxWaitMs = Math.min(config.concurrencyWaitMs, remainingBudgetMs);
-
     if (signal?.aborted) {
       throw new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
         statusCode: 504,
@@ -366,6 +512,16 @@ export class GeminiProviderService {
       });
     }
 
+    if (this.activeRequests < config.maxConcurrent) {
+      this.activeRequests += 1;
+      return 0;
+    }
+
+    const queueStartedAt = this.now();
+    const maxQueueSize = config.maxConcurrent * 2;
+    const remainingBudgetMs = Math.max(0, deadlineAt - queueStartedAt);
+    const maxWaitMs = Math.min(config.concurrencyWaitMs, remainingBudgetMs);
+
     if (remainingBudgetMs <= 0) {
       throw new GeminiProviderError(
         'AI_TIMEOUT',
@@ -384,11 +540,14 @@ export class GeminiProviderService {
       this.log.warn(
         {
           event: 'gemini.request.rejected_concurrency',
+          feature,
           correlationId,
           model: config.model,
           activeRequests: this.activeRequests,
           queuedRequests: this.concurrencyQueue.length,
           maxConcurrent: config.maxConcurrent,
+          queueWaitMs: 0,
+          category: 'RATE_LIMITED',
           terminationReason: 'CONCURRENCY_REJECTED',
         },
         'Gemini AI request rejected because concurrency limit was reached',
@@ -426,10 +585,11 @@ export class GeminiProviderService {
 
       const waiter: ConcurrencyWaiter = {
         grant: () => {
-          if (settled) return;
+          if (settled) return false;
           settled = true;
           cleanup();
           resolve();
+          return true;
         },
         reject: (err) => {
           if (settled) return;
@@ -459,12 +619,15 @@ export class GeminiProviderService {
         this.log.warn(
           {
             event: 'gemini.request.rejected_concurrency',
+            feature,
             correlationId,
             model: config.model,
             activeRequests: this.activeRequests,
             queuedRequests: this.concurrencyQueue.length,
             maxConcurrent: config.maxConcurrent,
             waitedMs: maxWaitMs,
+            queueWaitMs: maxWaitMs,
+            category: 'RATE_LIMITED',
             terminationReason: 'QUEUE_TIMEOUT',
           },
           'Gemini AI request timed out waiting for concurrency slot',
@@ -494,9 +657,8 @@ export class GeminiProviderService {
   private releaseConcurrencySlot(): void {
     while (this.concurrencyQueue.length > 0 && !this.shuttingDown) {
       const nextWaiter = this.concurrencyQueue.shift();
-      if (nextWaiter) {
+      if (nextWaiter && nextWaiter.grant()) {
         // Transfer the active slot directly to the queued waiter (activeRequests stays unchanged)
-        nextWaiter.grant();
         return;
       }
     }
@@ -520,7 +682,14 @@ export class GeminiProviderService {
     }
 
     if (retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) {
-      return Math.max(backoffMs, Math.round(retryAfterMs));
+      // Strictly respect Retry-After while adding small bounded positive jitter
+      // (up to 25% capped at 500ms) so concurrent Research & OCR retries do not synchronize.
+      const baseRetryAfter = Math.round(retryAfterMs);
+      const retryAfterJitter =
+        baseRetryAfter > 0
+          ? Math.round(this.random() * Math.min(500, Math.max(1, baseRetryAfter * 0.25)))
+          : 0;
+      return Math.max(backoffMs, baseRetryAfter + retryAfterJitter);
     }
     return backoffMs;
   }
@@ -528,6 +697,8 @@ export class GeminiProviderService {
   public async generateContent(
     input: GeminiGenerateContentInput,
   ): Promise<GeminiGenerateContentResult> {
+    const feature: GeminiFeatureName = input.feature ?? 'UNKNOWN';
+
     if (this.shuttingDown) {
       throw new GeminiProviderError(
         'AI_DISABLED',
@@ -598,18 +769,65 @@ export class GeminiProviderService {
 
     const startedAt = this.now();
     const deadlineAt = startedAt + effectiveDeadlineMs;
+    this.metricsByFeature[feature].requests += 1;
+
+    if (input.signal?.aborted) {
+      const cancelErr = new GeminiProviderError(
+        'AI_TIMEOUT',
+        'Gemini AI request was cancelled by client',
+        {
+          statusCode: 504,
+          category: 'REQUEST_TIMEOUT',
+          terminationReason: 'CLIENT_CANCELLED',
+          retryable: false,
+          fallbackEligible: false,
+          attempts: 0,
+        },
+      );
+      this.log.warn(
+        {
+          event: 'gemini.request.cancelled',
+          feature,
+          correlationId: input.correlationId,
+          model: config.model,
+          attempt: 0,
+          activeRequests: this.activeRequests,
+          queuedRequests: this.concurrencyQueue.length,
+          queueWaitMs: 0,
+          durationMs: 0,
+          category: cancelErr.category,
+          terminationReason: cancelErr.terminationReason,
+        },
+        'Gemini AI request was cancelled before acquiring concurrency slot',
+      );
+      this.recordFailureOutcomeMetrics(feature, cancelErr, 0);
+      throw cancelErr;
+    }
 
     let queueWaitMs = 0;
     if (this.activeRequests < config.maxConcurrent) {
       this.activeRequests += 1;
     } else {
-      queueWaitMs = await this.acquireConcurrencySlot(
-        config,
-        deadlineAt,
-        input.signal,
-        input.correlationId,
-      );
+      try {
+        queueWaitMs = await this.acquireConcurrencySlot(
+          config,
+          deadlineAt,
+          feature,
+          input.signal,
+          input.correlationId,
+        );
+        this.metricsByFeature[feature].totalQueueWaitMs += queueWaitMs;
+      } catch (slotError: unknown) {
+        const classifiedSlotError = classifyAndSanitizeGeminiError(slotError, { nowMs: this.now() });
+        this.recordFailureOutcomeMetrics(
+          feature,
+          classifiedSlotError,
+          Math.max(0, this.now() - startedAt),
+        );
+        throw classifiedSlotError;
+      }
     }
+    let hasSlot = true;
 
     let totalAttempts = 0;
 
@@ -630,6 +848,9 @@ export class GeminiProviderService {
 
         const remainingDeadlineMs = deadlineAt - this.now();
         if (remainingDeadlineMs <= 0) {
+          if (lastPrimaryError) {
+            break;
+          }
           throw new GeminiProviderError(
             'AI_TIMEOUT',
             'Gemini AI request exceeded its overall deadline. Please try again.',
@@ -649,25 +870,33 @@ export class GeminiProviderService {
         );
         const deadlineConstrained = remainingDeadlineMs <= effectivePerAttemptTimeoutMs;
         totalAttempts += 1;
+        this.metricsByFeature[feature].attempts += 1;
+        if (attempt > 1) {
+          this.metricsByFeature[feature].retries += 1;
+        }
         const attemptStartedAt = this.now();
 
         this.log.info(
           {
             event: 'gemini.attempt.started',
+            feature,
             correlationId: input.correlationId,
             model: config.model,
             attempt,
             maxAttempts: effectiveMaxAttempts,
             isFallback: false,
+            fallbackUsed: false,
+            activeRequests: this.activeRequests,
+            queuedRequests: this.concurrencyQueue.length,
             attemptTimeoutMs,
             remainingDeadlineMs,
-            queueWaitMs: attempt === 1 ? queueWaitMs : undefined,
+            queueWaitMs,
           },
           'Starting Gemini AI request attempt',
         );
 
         try {
-          const response = await this.executeSingleAttempt(
+          const { response, httpStatus } = await this.executeSingleAttempt(
             client,
             config.model,
             input,
@@ -676,7 +905,9 @@ export class GeminiProviderService {
           const attemptDurationMs = Math.max(0, this.now() - attemptStartedAt);
 
           return this.buildSuccessResult({
+            feature,
             response,
+            httpStatus,
             model: config.model,
             primaryModel: config.model,
             fallbackUsed: false,
@@ -699,6 +930,7 @@ export class GeminiProviderService {
               terminationReason: 'DEADLINE_EXCEEDED',
             });
           }
+          this.recordHttpStatusMetric(feature, classified.providerStatus);
           lastPrimaryError = classified;
 
           const delayMs = classified.retryable
@@ -729,18 +961,23 @@ export class GeminiProviderService {
           this.log.warn(
             {
               event: 'gemini.request.failed',
+              feature,
               correlationId: input.correlationId,
               model: config.model,
               code: classified.code,
               category: classified.category,
               terminationReason: classified.terminationReason,
+              httpStatus: classified.providerStatus,
               providerStatus: classified.providerStatus,
+              activeRequests: this.activeRequests,
+              queuedRequests: this.concurrencyQueue.length,
               retryAfterMs: classified.retryAfterMs,
               retryDelayMs: willRetry ? delayMs : undefined,
               retrySkipReason: willRetry ? undefined : retrySkipReason,
               attempt,
               maxAttempts: effectiveMaxAttempts,
               willRetry,
+              fallbackUsed: false,
               attemptDurationMs,
               remainingDeadlineMs: Math.max(0, deadlineAt - this.now()),
               queueWaitMs,
@@ -751,6 +988,13 @@ export class GeminiProviderService {
 
           if (!willRetry) {
             break;
+          }
+
+          // Release concurrency slot while sleeping on retry backoff so healthy requests from
+          // the other pipeline (Research <-> OCR) are not starved by sleeping retries.
+          if (hasSlot) {
+            this.releaseConcurrencySlot();
+            hasSlot = false;
           }
 
           await this.sleepWithAbortAndShutdown(delayMs, input.signal);
@@ -778,6 +1022,36 @@ export class GeminiProviderService {
               attempts: totalAttempts,
             });
           }
+
+          if (deadlineAt - this.now() < minAttemptBudgetMs) {
+            break;
+          }
+
+          try {
+            const retryQueueWaitMs = await this.acquireConcurrencySlot(
+              config,
+              deadlineAt,
+              feature,
+              input.signal,
+              input.correlationId,
+            );
+            hasSlot = true;
+            queueWaitMs += retryQueueWaitMs;
+            this.metricsByFeature[feature].totalQueueWaitMs += retryQueueWaitMs;
+          } catch (reacquireErr: unknown) {
+            if (
+              reacquireErr instanceof GeminiProviderError &&
+              reacquireErr.terminationReason === 'DEADLINE_EXCEEDED' &&
+              lastPrimaryError
+            ) {
+              break;
+            }
+            throw reacquireErr;
+          }
+
+          if (deadlineAt - this.now() < minAttemptBudgetMs) {
+            break;
+          }
         }
       }
 
@@ -793,86 +1067,126 @@ export class GeminiProviderService {
       );
 
       if (shouldFallback && resolvedFallbackModel && lastPrimaryError) {
-        const fallbackTimeoutMs = Math.max(
-          1,
-          Math.min(effectivePerAttemptTimeoutMs, remainingForFallbackMs),
-        );
-        const fallbackDeadlineConstrained = remainingForFallbackMs <= effectivePerAttemptTimeoutMs;
-        totalAttempts += 1;
-        const fallbackStartedAt = this.now();
-
-        this.log.warn(
-          {
-            event: 'gemini.request.fallback_triggered',
-            correlationId: input.correlationId,
-            primaryModel: config.model,
-            fallbackModel: resolvedFallbackModel,
-            reasonCategory: lastPrimaryError.category,
-            reasonCode: lastPrimaryError.code,
-            providerStatus: lastPrimaryError.providerStatus,
-            fallbackTimeoutMs,
-            remainingMs: remainingForFallbackMs,
-          },
-          'Falling back to configured secondary Gemini model after temporary availability failure',
-        );
-
-        try {
-          const fallbackResponse = await this.executeSingleAttempt(
-            client,
-            resolvedFallbackModel,
-            input,
-            fallbackTimeoutMs,
+        if (!hasSlot) {
+          const fallbackQueueWaitMs = await this.acquireConcurrencySlot(
+            config,
+            deadlineAt,
+            feature,
+            input.signal,
+            input.correlationId,
           );
-          const attemptDurationMs = Math.max(0, this.now() - fallbackStartedAt);
+          hasSlot = true;
+          queueWaitMs += fallbackQueueWaitMs;
+          this.metricsByFeature[feature].totalQueueWaitMs += fallbackQueueWaitMs;
+        }
 
-          return this.buildSuccessResult({
-            response: fallbackResponse,
-            model: resolvedFallbackModel,
-            primaryModel: config.model,
-            fallbackUsed: true,
-            startedAt,
-            attemptDurationMs,
-            queueWaitMs,
-            attempts: totalAttempts,
-            correlationId: input.correlationId,
-          });
-        } catch (fallbackError: unknown) {
-          const attemptDurationMs = Math.max(0, this.now() - fallbackStartedAt);
-          let classifiedFallback = classifyAndSanitizeGeminiError(fallbackError, {
-            nowMs: this.now(),
-          });
-          if (
-            classifiedFallback.code === 'AI_TIMEOUT' &&
-            classifiedFallback.terminationReason === 'ATTEMPT_TIMEOUT' &&
-            (fallbackDeadlineConstrained || deadlineAt - this.now() <= 0)
-          ) {
-            classifiedFallback = classifiedFallback.withExecutionMeta({
-              attempts: totalAttempts,
-              fallbackUsed: true,
-              terminationReason: 'DEADLINE_EXCEEDED',
-            });
-          }
+        const effectiveRemainingForFallbackMs = deadlineAt - this.now();
+        if (effectiveRemainingForFallbackMs >= minAttemptBudgetMs) {
+          const fallbackTimeoutMs = Math.max(
+            1,
+            Math.min(effectivePerAttemptTimeoutMs, effectiveRemainingForFallbackMs),
+          );
+          const fallbackDeadlineConstrained =
+            effectiveRemainingForFallbackMs <= effectivePerAttemptTimeoutMs;
+          totalAttempts += 1;
+          this.metricsByFeature[feature].attempts += 1;
+          this.metricsByFeature[feature].fallbackActivations += 1;
+          const fallbackStartedAt = this.now();
+
           this.log.warn(
             {
-              event: 'gemini.request.fallback_failed',
+              event: 'gemini.request.fallback_triggered',
+              feature,
               correlationId: input.correlationId,
+              model: resolvedFallbackModel,
               primaryModel: config.model,
               fallbackModel: resolvedFallbackModel,
-              code: classifiedFallback.code,
-              category: classifiedFallback.category,
-              terminationReason: classifiedFallback.terminationReason,
-              providerStatus: classifiedFallback.providerStatus,
-              attempts: totalAttempts,
+              attempt: totalAttempts,
+              isFallback: true,
+              fallbackUsed: true,
+              activeRequests: this.activeRequests,
+              queuedRequests: this.concurrencyQueue.length,
+              queueWaitMs,
+              reasonCategory: lastPrimaryError.category,
+              reasonCode: lastPrimaryError.code,
+              httpStatus: lastPrimaryError.providerStatus,
+              providerStatus: lastPrimaryError.providerStatus,
+              fallbackTimeoutMs,
+              remainingMs: effectiveRemainingForFallbackMs,
+            },
+            'Falling back to configured secondary Gemini model after temporary availability failure',
+          );
+
+          try {
+            const { response: fallbackResponse, httpStatus } = await this.executeSingleAttempt(
+              client,
+              resolvedFallbackModel,
+              input,
+              fallbackTimeoutMs,
+            );
+            const attemptDurationMs = Math.max(0, this.now() - fallbackStartedAt);
+            this.metricsByFeature[feature].fallbackSuccesses += 1;
+
+            return this.buildSuccessResult({
+              feature,
+              response: fallbackResponse,
+              httpStatus,
+              model: resolvedFallbackModel,
+              primaryModel: config.model,
+              fallbackUsed: true,
+              startedAt,
               attemptDurationMs,
               queueWaitMs,
-              durationMs: this.now() - startedAt,
-            },
-            'Fallback Gemini model request failed',
-          );
-          throw classifiedFallback.withExecutionMeta({
-            attempts: totalAttempts,
-            fallbackUsed: true,
-          });
+              attempts: totalAttempts,
+              correlationId: input.correlationId,
+            });
+          } catch (fallbackError: unknown) {
+            const attemptDurationMs = Math.max(0, this.now() - fallbackStartedAt);
+            let classifiedFallback = classifyAndSanitizeGeminiError(fallbackError, {
+              nowMs: this.now(),
+            });
+            if (
+              classifiedFallback.code === 'AI_TIMEOUT' &&
+              classifiedFallback.terminationReason === 'ATTEMPT_TIMEOUT' &&
+              (fallbackDeadlineConstrained || deadlineAt - this.now() <= 0)
+            ) {
+              classifiedFallback = classifiedFallback.withExecutionMeta({
+                attempts: totalAttempts,
+                fallbackUsed: true,
+                terminationReason: 'DEADLINE_EXCEEDED',
+              });
+            }
+            this.metricsByFeature[feature].fallbackFailures += 1;
+            this.recordHttpStatusMetric(feature, classifiedFallback.providerStatus);
+            this.log.warn(
+              {
+                event: 'gemini.request.fallback_failed',
+                feature,
+                correlationId: input.correlationId,
+                model: resolvedFallbackModel,
+                primaryModel: config.model,
+                fallbackModel: resolvedFallbackModel,
+                code: classifiedFallback.code,
+                category: classifiedFallback.category,
+                terminationReason: classifiedFallback.terminationReason,
+                httpStatus: classifiedFallback.providerStatus,
+                providerStatus: classifiedFallback.providerStatus,
+                activeRequests: this.activeRequests,
+                queuedRequests: this.concurrencyQueue.length,
+                attempt: totalAttempts,
+                attempts: totalAttempts,
+                fallbackUsed: true,
+                attemptDurationMs,
+                queueWaitMs,
+                durationMs: this.now() - startedAt,
+              },
+              'Fallback Gemini model request failed',
+            );
+            throw classifiedFallback.withExecutionMeta({
+              attempts: totalAttempts,
+              fallbackUsed: true,
+            });
+          }
         }
       }
 
@@ -893,13 +1207,25 @@ export class GeminiProviderService {
           attempts: totalAttempts,
         },
       );
+    } catch (finalError: unknown) {
+      const classifiedFinal = classifyAndSanitizeGeminiError(finalError, { nowMs: this.now() });
+      this.recordFailureOutcomeMetrics(
+        feature,
+        classifiedFinal,
+        Math.max(0, this.now() - startedAt),
+      );
+      throw classifiedFinal;
     } finally {
-      this.releaseConcurrencySlot();
+      if (hasSlot) {
+        this.releaseConcurrencySlot();
+      }
     }
   }
 
   private buildSuccessResult(params: {
+    feature: GeminiFeatureName;
     response: Pick<GenerateContentResponse, 'text' | 'usageMetadata' | 'candidates'>;
+    httpStatus: number;
     model: string;
     primaryModel: string;
     fallbackUsed: boolean;
@@ -911,6 +1237,7 @@ export class GeminiProviderService {
   }): GeminiGenerateContentResult {
     const receivedAtMs = this.now();
     const geminiResponseReceivedAt = new Date(receivedAtMs).toISOString();
+    this.recordHttpStatusMetric(params.feature, params.httpStatus);
     const text = typeof params.response.text === 'string' ? params.response.text.trim() : '';
     if (!text) {
       throw new GeminiProviderError(
@@ -922,6 +1249,7 @@ export class GeminiProviderService {
           terminationReason: 'RESPONSE_VALIDATION_ERROR',
           retryable: false,
           fallbackEligible: false,
+          providerStatus: params.httpStatus,
           attempts: params.attempts,
           fallbackUsed: params.fallbackUsed,
         },
@@ -929,6 +1257,9 @@ export class GeminiProviderService {
     }
 
     const durationMs = Math.max(0, receivedAtMs - params.startedAt);
+    this.metricsByFeature[params.feature].successes += 1;
+    this.metricsByFeature[params.feature].totalDurationMs += durationMs;
+
     const usageMetadata = params.response.usageMetadata
       ? {
           promptTokenCount: params.response.usageMetadata.promptTokenCount,
@@ -944,9 +1275,14 @@ export class GeminiProviderService {
         event: params.fallbackUsed
           ? 'gemini.request.fallback_succeeded'
           : 'gemini.request.succeeded',
+        feature: params.feature,
         correlationId: params.correlationId,
         model: params.model,
-        ...(params.fallbackUsed ? { primaryModel: params.primaryModel, fallbackUsed: true } : {}),
+        ...(params.fallbackUsed ? { primaryModel: params.primaryModel } : {}),
+        fallbackUsed: params.fallbackUsed,
+        httpStatus: params.httpStatus,
+        activeRequests: this.activeRequests,
+        queuedRequests: this.concurrencyQueue.length,
         attempt: params.attempts,
         attemptDurationMs: params.attemptDurationMs,
         queueWaitMs: params.queueWaitMs,
@@ -969,6 +1305,7 @@ export class GeminiProviderService {
       ...(params.fallbackUsed
         ? { primaryModel: params.primaryModel, fallbackUsed: true }
         : {}),
+      httpStatus: params.httpStatus,
       durationMs,
       queueWaitMs: params.queueWaitMs,
       geminiResponseReceivedAt,
@@ -983,7 +1320,20 @@ export class GeminiProviderService {
     model: string,
     input: GeminiGenerateContentInput,
     timeoutMs: number,
-  ): Promise<Pick<GenerateContentResponse, 'text' | 'usageMetadata' | 'candidates'>> {
+  ): Promise<{
+    response: Pick<GenerateContentResponse, 'text' | 'usageMetadata' | 'candidates'>;
+    httpStatus: number;
+  }> {
+    if (input.signal?.aborted) {
+      throw new GeminiProviderError('AI_TIMEOUT', 'Gemini AI request was cancelled by client', {
+        statusCode: 504,
+        category: 'REQUEST_TIMEOUT',
+        terminationReason: 'CLIENT_CANCELLED',
+        retryable: false,
+        fallbackEligible: false,
+      });
+    }
+
     const controller = new AbortController();
     this.activeControllers.add(controller);
 
@@ -1006,11 +1356,7 @@ export class GeminiProviderService {
       );
     };
     if (input.signal) {
-      if (input.signal.aborted) {
-        onExternalAbort();
-      } else {
-        input.signal.addEventListener('abort', onExternalAbort, { once: true });
-      }
+      input.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
     const timeoutPromise = new Promise<never>((_, reject) => {
@@ -1079,12 +1425,17 @@ export class GeminiProviderService {
     requestPromise.catch(() => {});
 
     try {
-      return await Promise.race([requestPromise, timeoutPromise]);
+      const response = await Promise.race([requestPromise, timeoutPromise]);
+      return {
+        response,
+        httpStatus: httpContext.httpStatus ?? 200,
+      };
     } catch (error: unknown) {
       throw classifyAndSanitizeGeminiError(error, {
         timedOut,
         cancelled: clientAborted,
         retryAfterHeader: httpContext.retryAfterHeader,
+        providerStatusFallback: httpContext.httpStatus,
         nowMs: this.now(),
       });
     } finally {

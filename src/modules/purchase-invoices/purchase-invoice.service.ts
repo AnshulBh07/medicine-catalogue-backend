@@ -321,6 +321,7 @@ export class PurchaseInvoiceService {
         let providerResult: GeminiGenerateContentResult;
         try {
           providerResult = await this.provider.generateContent({
+            feature: 'PURCHASE_INVOICE',
             contents,
             systemInstruction: PURCHASE_INVOICE_SYSTEM_INSTRUCTION,
             responseMimeType: 'application/json',

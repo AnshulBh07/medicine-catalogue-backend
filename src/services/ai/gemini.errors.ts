@@ -446,18 +446,23 @@ function classify429OrQuotaError(params: {
   const { lowerMessage, rpcInfo, retryAfterMs, providerStatus } = params;
   const effectiveRetryAfterMs = retryAfterMs ?? rpcInfo?.retryDelayMs;
 
-  const explicitQuotaExhausted =
+  const hasPerMinuteHint =
+    Boolean(rpcInfo?.hasPerMinuteQuotaViolation) ||
+    lowerMessage.includes('per minute') ||
+    lowerMessage.includes('requests per minute') ||
+    lowerMessage.includes('tokens per minute');
+
+  // Hard quota exhaustion (daily limit, zero limit, explicit insufficient/exhausted quota)
+  // is never retryable even if a RetryInfo field is present.
+  const hardQuotaExhausted =
     Boolean(rpcInfo?.hasDailyOrZeroQuotaViolation) ||
-    lowerMessage.includes('exceeded your current quota') ||
     lowerMessage.includes('quota exhausted') ||
     lowerMessage.includes('insufficient quota') ||
-    lowerMessage.includes('billing') ||
-    lowerMessage.includes('plan and billing') ||
     lowerMessage.includes('daily limit') ||
     lowerMessage.includes('per day') ||
     lowerMessage.includes('limit: 0');
 
-  if (explicitQuotaExhausted) {
+  if (hardQuotaExhausted) {
     return new GeminiProviderError(
       'AI_QUOTA_EXCEEDED',
       'Gemini AI usage quota has been exhausted. Please enter details manually or contact an administrator.',
@@ -471,17 +476,24 @@ function classify429OrQuotaError(params: {
     );
   }
 
+  // Google's 429 RESOURCE_EXHAUSTED responses often include generic "exceeded your current quota /
+  // plan and billing" boilerplate even for temporary per-minute (RPM/TPM) rate limits that carry
+  // a PerMinute QuotaFailure violation. Treat explicit per-minute / transient rate-limit hints as
+  // retryable RATE_LIMITED; treat generic billing/quota boilerplate without per-minute hints as
+  // non-retryable QUOTA_EXHAUSTED.
+  const hasGenericQuotaBoilerplate =
+    lowerMessage.includes('exceeded your current quota') ||
+    lowerMessage.includes('billing') ||
+    lowerMessage.includes('plan and billing');
+
   const explicitTransientRateLimit =
-    effectiveRetryAfterMs !== undefined ||
-    Boolean(rpcInfo?.hasPerMinuteQuotaViolation) ||
+    hasPerMinuteHint ||
     lowerMessage.includes('rate limit') ||
     lowerMessage.includes('rate_limit') ||
     lowerMessage.includes('too many requests') ||
-    lowerMessage.includes('per minute') ||
-    lowerMessage.includes('requests per minute') ||
-    lowerMessage.includes('tokens per minute') ||
     lowerMessage.includes('temporarily throttled') ||
-    lowerMessage.includes('try again in');
+    lowerMessage.includes('try again in') ||
+    (effectiveRetryAfterMs !== undefined && !hasGenericQuotaBoilerplate);
 
   if (explicitTransientRateLimit) {
     return new GeminiProviderError(
@@ -494,6 +506,20 @@ function classify429OrQuotaError(params: {
         fallbackEligible: false,
         providerStatus,
         retryAfterMs: effectiveRetryAfterMs,
+      },
+    );
+  }
+
+  if (hasGenericQuotaBoilerplate) {
+    return new GeminiProviderError(
+      'AI_QUOTA_EXCEEDED',
+      'Gemini AI usage quota has been exhausted. Please enter details manually or contact an administrator.',
+      {
+        statusCode: 429,
+        category: 'QUOTA_EXHAUSTED',
+        retryable: false,
+        fallbackEligible: false,
+        providerStatus,
       },
     );
   }
@@ -524,6 +550,7 @@ export const classifyAndSanitizeGeminiError = (
     timedOut?: boolean;
     cancelled?: boolean;
     retryAfterHeader?: string | null;
+    providerStatusFallback?: number;
     nowMs?: number;
   },
 ): GeminiProviderError => {
@@ -578,7 +605,14 @@ export const classifyAndSanitizeGeminiError = (
     extractRetryAfterFromError(error, options?.retryAfterHeader, nowMs) ??
     rpcInfo?.retryDelayMs;
 
-  const providerStatus = extractNumericStatus(error);
+  const providerStatus =
+    extractNumericStatus(error) ??
+    (typeof options?.providerStatusFallback === 'number' &&
+    Number.isInteger(options.providerStatusFallback) &&
+    options.providerStatusFallback >= 100 &&
+    options.providerStatusFallback <= 599
+      ? options.providerStatusFallback
+      : undefined);
   if (providerStatus !== undefined) {
     if (providerStatus === 401 || providerStatus === 403) {
       return new GeminiProviderError(

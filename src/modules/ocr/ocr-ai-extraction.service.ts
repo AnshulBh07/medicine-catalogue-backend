@@ -82,6 +82,7 @@ export interface OcrAiExtractionDependencies {
   logger?: GeminiProviderLogger;
   compositionStore?: CompositionResolverStore;
   signal?: AbortSignal;
+  correlationId?: string;
   cacheTtlMs?: number;
   maxCacheEntries?: number;
   now?: () => number;
@@ -186,8 +187,10 @@ export class OcrAiExtractionService {
 
   public async extractMedicineAssisted(
     input: ExtractAssistedRequestInput,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; correlationId?: string },
   ): Promise<AssistedOcrExtractionResponse> {
+    const correlationId = options?.correlationId ?? crypto.randomUUID();
+
     if (input.consentGranted !== true) {
       throw new AppError(
         400,
@@ -200,7 +203,10 @@ export class OcrAiExtractionService {
       this.log.info(
         {
           event: 'ocr.ai_extraction.skipped_disabled',
+          feature: 'OCR',
+          correlationId,
           imageCount: input.images.length,
+          terminationReason: 'AI_DISABLED',
         },
         'AI-assisted OCR extraction skipped because Gemini OCR is disabled',
       );
@@ -208,7 +214,13 @@ export class OcrAiExtractionService {
         503,
         'AI_DISABLED',
         'AI-assisted medicine extraction is currently disabled. Continue with local on-device OCR.',
-        { category: 'INVALID_REQUEST', retryable: false, alreadyRetried: false, configError: true },
+        {
+          category: 'INVALID_REQUEST',
+          terminationReason: 'AI_DISABLED',
+          retryable: false,
+          alreadyRetried: false,
+          configError: true,
+        },
       );
     }
 
@@ -216,7 +228,10 @@ export class OcrAiExtractionService {
       this.log.warn(
         {
           event: 'ocr.ai_extraction.not_configured',
+          feature: 'OCR',
+          correlationId,
           imageCount: input.images.length,
+          terminationReason: 'AI_NOT_CONFIGURED',
         },
         'AI-assisted OCR extraction unavailable because Gemini provider is not configured',
       );
@@ -226,6 +241,7 @@ export class OcrAiExtractionService {
         'AI-assisted medicine extraction is not configured. Continue with local on-device OCR.',
         {
           category: 'AUTHENTICATION_ERROR',
+          terminationReason: 'AI_NOT_CONFIGURED',
           retryable: false,
           alreadyRetried: false,
           configError: true,
@@ -234,6 +250,15 @@ export class OcrAiExtractionService {
     }
 
     const startedAt = this.now();
+
+    if (options?.signal?.aborted) {
+      throw new AppError(504, 'AI_TIMEOUT', 'Request was cancelled by client.', {
+        category: 'REQUEST_TIMEOUT',
+        terminationReason: 'CLIENT_CANCELLED',
+        retryable: false,
+        alreadyRetried: false,
+      });
+    }
 
     // 1. Validate content, enforce byte/pixel limits, orient, resize (<= 1280px), and JPEG-encode in memory
     const preprocessedImages = await preprocessAssistedOcrImages(input.images);
@@ -257,12 +282,15 @@ export class OcrAiExtractionService {
       this.log.info(
         {
           event: 'ocr.ai_extraction.cache_hit',
+          feature: 'OCR',
+          correlationId,
           cacheKey,
           model: cachedEntry.model,
           promptVersion: MEDICINE_PACKAGING_PROMPT_VERSION,
           photosProcessed: cachedEntry.photosProcessed,
           durationMs: totalDurationMs,
           status: cachedEntry.validated.status,
+          terminationReason: 'CACHE_HIT',
         },
         'Gemini-assisted medicine packaging extraction served from in-memory cache',
       );
@@ -321,6 +349,8 @@ export class OcrAiExtractionService {
         this.log.info(
           {
             event: 'ocr.ai_extraction.started',
+            feature: 'OCR',
+            correlationId,
             model: this.provider.getModel(),
             promptVersion: MEDICINE_PACKAGING_PROMPT_VERSION,
             photosProcessed: preprocessedImages.length,
@@ -340,6 +370,7 @@ export class OcrAiExtractionService {
         let providerResult: GeminiGenerateContentResult;
         try {
           providerResult = await this.provider.generateContent({
+            feature: 'OCR',
             contents,
             systemInstruction: MEDICINE_PACKAGING_SYSTEM_INSTRUCTION,
             responseMimeType: 'application/json',
@@ -347,16 +378,21 @@ export class OcrAiExtractionService {
             temperature: ASSISTED_OCR_TEMPERATURE,
             maxOutputTokens: ASSISTED_OCR_MAX_OUTPUT_TOKENS,
             signal: sharedSignal,
+            correlationId,
           });
         } catch (error: unknown) {
           if (error instanceof GeminiProviderError) {
             this.log.warn(
               {
                 event: 'ocr.ai_extraction.provider_failed',
+                feature: 'OCR',
+                correlationId,
                 code: error.code,
                 category: error.category,
+                terminationReason: error.terminationReason,
                 statusCode: error.statusCode,
                 providerStatus: error.providerStatus,
+                retryAfterMs: error.retryAfterMs,
                 attempts: error.attempts,
                 fallbackUsed: error.fallbackUsed,
                 durationMs: this.now() - startedAt,
@@ -371,6 +407,9 @@ export class OcrAiExtractionService {
           this.log.warn(
             {
               event: 'ocr.ai_extraction.unexpected_error',
+              feature: 'OCR',
+              correlationId,
+              terminationReason: 'UNKNOWN_ERROR',
               durationMs: this.now() - startedAt,
             },
             'Gemini-assisted extraction encountered an unexpected error',
@@ -379,7 +418,12 @@ export class OcrAiExtractionService {
             502,
             'AI_PROVIDER_ERROR',
             'AI-assisted extraction failed. Continue with local on-device OCR.',
-            { category: 'UNKNOWN_ERROR', retryable: true, alreadyRetried: false },
+            {
+              category: 'UNKNOWN_ERROR',
+              terminationReason: 'UNKNOWN_ERROR',
+              retryable: true,
+              alreadyRetried: false,
+            },
           );
         }
 
@@ -476,12 +520,16 @@ export class OcrAiExtractionService {
         this.log.info(
           {
             event: 'ocr.ai_extraction.succeeded',
+            feature: 'OCR',
+            correlationId,
             model: providerResult.model,
             ...(providerResult.fallbackUsed ? { fallbackUsed: true } : {}),
             promptVersion: MEDICINE_PACKAGING_PROMPT_VERSION,
             photosProcessed: preprocessedImages.length,
             attempts: providerResult.attempts,
+            queueWaitMs: providerResult.queueWaitMs ?? 0,
             durationMs: Math.max(0, this.now() - startedAt),
+            terminationReason: 'SUCCESS',
             fieldsExtractedCount: validated.fieldsExtractedCount,
             validationErrorCount: validated.validationErrors.length,
             ambiguityCount: validated.ambiguities.length,
@@ -506,6 +554,8 @@ export class OcrAiExtractionService {
           this.log.info(
             {
               event: 'ocr.ai_extraction.coalesced',
+              feature: 'OCR',
+              correlationId,
               cacheKey,
             },
             'Coalescing concurrent identical medicine packaging extraction request',
@@ -552,7 +602,13 @@ export async function extractMedicineAssisted(
 ): Promise<AssistedOcrExtractionResponse> {
   if (dependencies && (dependencies.provider || dependencies.logger || dependencies.compositionStore)) {
     const scopedService = new OcrAiExtractionService(dependencies);
-    return scopedService.extractMedicineAssisted(input, { signal: dependencies.signal });
+    return scopedService.extractMedicineAssisted(input, {
+      signal: dependencies.signal,
+      correlationId: dependencies.correlationId,
+    });
   }
-  return ocrAiExtractionService.extractMedicineAssisted(input, { signal: dependencies?.signal });
+  return ocrAiExtractionService.extractMedicineAssisted(input, {
+    signal: dependencies?.signal,
+    correlationId: dependencies?.correlationId,
+  });
 }
